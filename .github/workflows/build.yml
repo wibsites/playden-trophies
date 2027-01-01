@@ -16,8 +16,6 @@ permissions:
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
-    env:
-      PS5_PAYLOAD_SDK: ${{ runner.tool_cache }}/ps5-payload-sdk
 
     steps:
       - name: Checkout Playden Trophies
@@ -40,11 +38,13 @@ jobs:
         id: sdk-cache
         uses: actions/cache@v4
         with:
-          path: ${{ env.PS5_PAYLOAD_SDK }}
+          path: ${{ runner.tool_cache }}/ps5-payload-sdk
           key: ps5-payload-sdk-${{ runner.os }}-clang18-${{ steps.sdk-ref.outputs.sha }}
 
       - name: Build ps5-payload-dev/sdk from Source (Pure C, No libcxx)
         if: steps.sdk-cache.outputs.cache-hit != 'true'
+        env:
+          PS5_PAYLOAD_SDK: ${{ runner.tool_cache }}/ps5-payload-sdk
         run: |
           git clone --depth 1 https://github.com/ps5-payload-dev/sdk.git /tmp/ps5-payload-sdk-src
           make -C /tmp/ps5-payload-sdk-src LLVM_CONFIG=llvm-config-18 DESTDIR="${PS5_PAYLOAD_SDK}" install
@@ -66,6 +66,8 @@ jobs:
           make test HOST_CC=clang-18
 
       - name: Cross-Compile playden-trophies.elf for PS5 (FW 14.23)
+        env:
+          PS5_PAYLOAD_SDK: ${{ runner.tool_cache }}/ps5-payload-sdk
         run: |
           make ps5 PS5_PAYLOAD_SDK="${PS5_PAYLOAD_SDK}"
           file playden-trophies.elf
