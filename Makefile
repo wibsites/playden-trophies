@@ -71,7 +71,8 @@ $(EMBEDDED_H) $(EMBEDDED_C): scripts/gen_web_assets.py assets/param.json assets/
 # PS5 Payload Target (requires PS5_PAYLOAD_SDK built with clang-18 / lld-18)
 # =========================================================================
 PS5_PAYLOAD_SDK ?= /opt/ps5-payload-sdk
-export LLVM_CONFIG ?= llvm-config-18
+LLVM_CONFIG ?= $(shell command -v llvm-config-18 2>/dev/null || echo /usr/bin/llvm-config-18)
+export LLVM_CONFIG
 PS5_CC    := $(PS5_PAYLOAD_SDK)/bin/prospero-clang
 PS5_STRIP := $(PS5_PAYLOAD_SDK)/bin/prospero-strip
 

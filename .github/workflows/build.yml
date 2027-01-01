@@ -52,10 +52,11 @@ jobs:
         if: steps.sdk-cache.outputs.cache-hit != 'true'
         env:
           PS5_PAYLOAD_SDK: ${{ runner.tool_cache }}/ps5-payload-sdk
-          LLVM_CONFIG: llvm-config-18
+          LLVM_CONFIG: /usr/bin/llvm-config-18
         run: |
+          LLVM_CFG="$(command -v llvm-config-18)"
           git clone --depth 1 https://github.com/ps5-payload-dev/sdk.git /tmp/ps5-payload-sdk-src
-          make -C /tmp/ps5-payload-sdk-src LLVM_CONFIG=llvm-config-18 DESTDIR="${PS5_PAYLOAD_SDK}" install
+          make -C /tmp/ps5-payload-sdk-src LLVM_CONFIG="${LLVM_CFG}" DESTDIR="${PS5_PAYLOAD_SDK}" install
           rm -rf /tmp/ps5-payload-sdk-src
           echo "=== Verify crt1.o compiler & __kernel_init ==="
           readelf -p .comment "${PS5_PAYLOAD_SDK}/target/lib/crt1.o"
@@ -79,14 +80,15 @@ jobs:
       - name: Cross-Compile playden-trophies.elf for PS5 (FW 14.23, Strict clang-18)
         env:
           PS5_PAYLOAD_SDK: ${{ runner.tool_cache }}/ps5-payload-sdk
-          LLVM_CONFIG: llvm-config-18
+          LLVM_CONFIG: /usr/bin/llvm-config-18
         run: |
-          echo "=== Active prospero toolchain ==="
+          export LLVM_CONFIG="$(command -v llvm-config-18)"
+          echo "=== Active prospero toolchain (LLVM_CONFIG=${LLVM_CONFIG}) ==="
           "${PS5_PAYLOAD_SDK}/bin/prospero-llvm-config" --version | grep -q "^18\."
           "${PS5_PAYLOAD_SDK}/bin/prospero-clang" --version | head -n 2
           "${PS5_PAYLOAD_SDK}/bin/ld.lld" --version | head -n 1
           "${PS5_PAYLOAD_SDK}/bin/ld.lld" --version | grep -q "18\."
-          make ps5 PS5_PAYLOAD_SDK="${PS5_PAYLOAD_SDK}" LLVM_CONFIG=llvm-config-18
+          make ps5 PS5_PAYLOAD_SDK="${PS5_PAYLOAD_SDK}" LLVM_CONFIG="${LLVM_CONFIG}"
           file playden-trophies.elf
           ls -lh playden-trophies.elf playden-trophies-debug.elf
           sha256sum playden-trophies.elf > playden-trophies.elf.sha256
