@@ -13,6 +13,7 @@
 #include "cJSON.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -23,9 +24,10 @@
 
 #if PLAYDEN_PLATFORM_PS5
 #include <sys/syscall.h>
-extern int sceNetCtlInit(void);
-extern int sceUserServiceInitialize(void *init_param);
-extern int sceUserServiceTerminate(void);
+/* Provided by libkernel_web.sprx (always loaded in every PS5 process). */
+extern int sceKernelSendNotificationRequest(int device,
+                                            orbis_notify_request_t *req,
+                                            size_t size, int blocking);
 #endif
 
 static volatile sig_atomic_t g_stop_requested = 0;
@@ -33,6 +35,54 @@ static volatile sig_atomic_t g_stop_requested = 0;
 static void handle_stop_signal(int sig) {
     (void)sig;
     g_stop_requested = 1;
+}
+
+/* =========================================================================
+ * Immediate Boot Proof (runs at the very first line of main() before SQLite,
+ * HTTP server, scanner, or any optional runtime initialization).
+ * ========================================================================= */
+static void write_boot_ok_marker(const char *data_dir) {
+    if (!data_dir || data_dir[0] == '\0') return;
+    (void)playden_mkdir_p(data_dir, 0755);
+
+    char marker_path[PLAYDEN_PATH_MAX];
+    if (snprintf(marker_path, sizeof(marker_path), "%s/boot_ok.txt",
+                 data_dir) >= (int)sizeof(marker_path)) {
+        return;
+    }
+
+    int fd = open(marker_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) {
+        char buf[160];
+        int len = snprintf(buf, sizeof(buf),
+                           "PTV: main() started (v%s, pid=%d)\n",
+                           PLAYDEN_TROPHIES_VERSION, (int)getpid());
+        if (len > 0) {
+            size_t to_write = ((size_t)len < sizeof(buf))
+                                  ? (size_t)len
+                                  : (sizeof(buf) - 1u);
+            ssize_t wr = write(fd, buf, to_write);
+            (void)wr;
+        }
+        (void)fsync(fd);
+        (void)close(fd);
+    }
+}
+
+static void send_early_boot_notification(void) {
+#if PLAYDEN_PLATFORM_PS5
+    orbis_notify_request_t req;
+    memset(&req, 0, sizeof(req));
+    req.type = 0;
+    req.req_id = 0;
+    req.priority = 0;
+    req.msg_id = 0;
+    req.target_id = -1;
+    req.user_id = -1;
+    req.use_icon_image_uri = 0;
+    snprintf(req.message, sizeof(req.message), "PTV: main() started");
+    (void)sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
+#endif
 }
 
 typedef struct {
@@ -225,12 +275,13 @@ int main(int argc, char *argv[]) {
     const char *data_dir_override = NULL;
     uint16_t port = PLAYDEN_HTTP_PORT;
 
-    for (int i = 1; i < argc; i++) {
+    for (int i = 1; i < argc && argv != NULL; i++) {
+        if (!argv[i]) continue;
         if (strcmp(argv[i], "--selftest") == 0) {
             selftest = true;
-        } else if (strcmp(argv[i], "--data-dir") == 0 && i + 1 < argc) {
+        } else if (strcmp(argv[i], "--data-dir") == 0 && i + 1 < argc && argv[i + 1]) {
             data_dir_override = argv[++i];
-        } else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
+        } else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc && argv[i + 1]) {
             int p = atoi(argv[++i]);
             if (p > 0 && p <= 65535) port = (uint16_t)p;
         }
@@ -240,19 +291,12 @@ int main(int argc, char *argv[]) {
         return run_selftest(data_dir_override);
     }
 
-    signal(SIGPIPE, SIG_IGN);
-    struct sigaction sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = handle_stop_signal;
-    sigaction(SIGTERM, &sa, NULL);
-    sigaction(SIGINT, &sa, NULL);
-
-#if PLAYDEN_PLATFORM_PS5
-    syscall(SYS_thr_set_name, -1, PLAYDEN_PROC_NAME);
-    (void)sceNetCtlInit();
-    int user_prio = 256;
-    bool user_svc_ok = (sceUserServiceInitialize(&user_prio) == 0);
-#endif
+    /* Step 0 (IMMEDIATE): Prove main() started BEFORE any SQLite/web/scanner init */
+    const char *boot_dir = (data_dir_override && data_dir_override[0] != '\0')
+                               ? data_dir_override
+                               : PLAYDEN_DEFAULT_DATA_DIR;
+    write_boot_ok_marker(boot_dir);
+    send_early_boot_notification();
 
     app_runtime_t rt;
     memset(&rt, 0, sizeof(rt));
@@ -264,35 +308,57 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    LOG_INFO("MAIN", "Starting Playden Trophies v%s (pid=%d)",
+    LOG_INFO("BOOT", "Step 1: boot_ok.txt written & 'PTV: main() started' sent (v%s, pid=%d)",
              PLAYDEN_TROPHIES_VERSION, (int)getpid());
 
-    /* Cleanly replace any existing instance before binding port 8190 or opening Avcap2 */
+    signal(SIGPIPE, SIG_IGN);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_stop_signal;
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+
+#if PLAYDEN_PLATFORM_PS5
+    syscall(SYS_thr_set_name, -1, PLAYDEN_PROC_NAME);
+#endif
+    LOG_INFO("BOOT", "Step 2: signal handlers and thread name initialized");
+
+    /* Cleanly replace any existing instance before binding port 8190 */
     snprintf(rt.pid_file, sizeof(rt.pid_file), "%s/app.pid", rt.paths.data_dir);
+    LOG_INFO("BOOT", "Step 3: checking/replacing previous instance via %s", rt.pid_file);
     replace_previous_instance(rt.pid_file);
 
-    /* 1. Initialize config, default trophy.wav, and persistent SQLite database */
+    /* Load config (capture_mode defaults to OFF) and ensure default trophy.wav */
+    LOG_INFO("BOOT", "Step 4: loading config from %s", rt.paths.config_path);
     (void)config_load(rt.paths.config_path, &rt.cfg);
     (void)config_ensure_default_sound(&rt.paths);
+    LOG_INFO("BOOT", "Step 4 OK: capture_mode=%s capture_enabled=%d auto_install_tile=%d",
+             capture_mode_to_str(rt.cfg.capture_mode),
+             rt.cfg.capture_enabled ? 1 : 0,
+             rt.cfg.auto_install_tile ? 1 : 0);
 
+    /* Open persistent SQLite database */
+    LOG_INFO("BOOT", "Step 5: opening SQLite database %s", rt.paths.db_path);
     if (db_open(&rt.db, rt.paths.db_path) != 0) {
         LOG_ERROR("MAIN", "Fatal: failed opening SQLite database %s", rt.paths.db_path);
         (void)unlink(rt.pid_file);
         logger_shutdown();
         return 1;
     }
+    LOG_INFO("BOOT", "Step 5 OK: SQLite database opened cleanly");
 
-    /* 2. Non-fatal Media Tab tile (PLDT00001) check/registration */
-    if (rt.cfg.auto_install_tile) {
-        (void)media_tile_ensure_installed();
-    }
+    /* Media Tab tile registration is intentionally NOT called automatically at boot */
+    LOG_INFO("BOOT", "Step 6: skipping automatic media_tile install at boot (manual only)");
 
-    /* Prepare capture engine and watcher structures before wiring to web server */
+    /* Prepare capture engine (remains completely idle/OFF unless user enables it) */
+    LOG_INFO("BOOT", "Step 7: creating capture engine (mode=%s)",
+             capture_mode_to_str(rt.cfg.capture_mode));
     rt.capture = capture_create(&rt.paths, &rt.cfg, on_clip_saved, &rt);
     if (!rt.capture) {
         LOG_WARN("MAIN", "Capture engine creation failed; continuing without video capture");
     }
 
+    LOG_INFO("BOOT", "Step 8: initializing watcher");
     if (watcher_init(&rt.watcher, &rt.db, &rt.paths, &rt.cfg,
                      on_trophy_unlocked, &rt) != 0) {
         LOG_ERROR("MAIN", "Failed initializing watcher");
@@ -302,8 +368,9 @@ int main(int argc, char *argv[]) {
         logger_shutdown();
         return 1;
     }
+    LOG_INFO("BOOT", "Step 8 OK: watcher initialized");
 
-    /* 3. Start HTTP + Range + WebSocket server on port 8190 */
+    /* Start HTTP + Range + WebSocket server on port 8190 */
     web_server_opts_t wopts;
     memset(&wopts, 0, sizeof(wopts));
     wopts.db = &rt.db;
@@ -313,6 +380,7 @@ int main(int argc, char *argv[]) {
     wopts.capture = rt.capture;
     wopts.port = port;
 
+    LOG_INFO("BOOT", "Step 9: starting HTTP/WebSocket server on port %u", (unsigned)port);
     rt.web = web_server_create(&wopts);
     if (!rt.web || web_server_start(rt.web) != 0) {
         LOG_ERROR("MAIN", "Failed starting HTTP server on port %u", (unsigned)port);
@@ -325,23 +393,28 @@ int main(int argc, char *argv[]) {
         logger_shutdown();
         return 1;
     }
+    LOG_INFO("BOOT", "Step 9 OK: HTTP/WebSocket server listening on port %u",
+             (unsigned)web_server_port(rt.web));
 
-    /* 4. Single PS5 startup notification with real LAN IP */
+    /* Send startup notification with detected LAN IP */
     char lan_ip[64];
     web_server_detect_lan_ip(lan_ip, sizeof(lan_ip));
     char start_msg[256];
     snprintf(start_msg, sizeof(start_msg),
              "Playden Trophies يعمل على http://%s:%u",
              lan_ip, (unsigned)web_server_port(rt.web));
+    LOG_INFO("BOOT", "Step 10: sending ready notification (%s)", start_msg);
     (void)notify_send_info(start_msg);
 
-    /* 5. Start watcher and hardware capture engine */
+    /* Start watcher thread and capture supervision thread (capture stays OFF by default) */
+    LOG_INFO("BOOT", "Step 11: starting watcher and capture worker threads");
     (void)watcher_start(&rt.watcher);
     if (rt.capture) {
         capture_set_games_present(rt.capture,
                                   watcher_installed_games_count(&rt.watcher) > 0);
         (void)capture_start(rt.capture);
     }
+    LOG_INFO("BOOT", "Step 12: Playden Trophies fully running; entering main loop");
 
     /* Main daemon supervision loop */
     int last_games_count = -1;
@@ -375,11 +448,5 @@ int main(int argc, char *argv[]) {
 
     LOG_INFO("MAIN", "Playden Trophies exited cleanly");
     logger_shutdown();
-
-#if PLAYDEN_PLATFORM_PS5
-    if (user_svc_ok) {
-        (void)sceUserServiceTerminate();
-    }
-#endif
     return 0;
 }

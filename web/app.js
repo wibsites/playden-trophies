@@ -846,7 +846,7 @@
   }
 
   function renderSettings(cfg, info) {
-    $("sel-capture-mode").value = cfg.capture_mode || "video_15s";
+    $("sel-capture-mode").value = cfg.capture_mode || "off";
     renderAvcapStatus(info);
     renderScanPaths(cfg.scan_paths || []);
   }

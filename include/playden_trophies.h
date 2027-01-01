@@ -13,7 +13,7 @@ extern "C" {
  * Version & Platform Detection
  * ========================================================================= */
 #ifndef PLAYDEN_TROPHIES_VERSION
-#define PLAYDEN_TROPHIES_VERSION "1.0.0"
+#define PLAYDEN_TROPHIES_VERSION "1.0.1"
 #endif
 
 #if defined(__PROSPERO__) && !defined(PLAYDEN_PLATFORM_HOST)

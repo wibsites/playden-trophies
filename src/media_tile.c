@@ -14,16 +14,68 @@
 #include <unistd.h>
 
 #if PLAYDEN_PLATFORM_PS5
+#include <dlfcn.h>
 #include <ps5/kernel.h>
-
-/* Verified libSceAppInstUtil.sprx exports (FW >= 12.00 / 14.23 safe).
- * STRICTLY FORBIDDEN: never import removed sceAppInstUtilAppInstallTitleDir. */
-extern int sceAppInstUtilInitialize(void);
-extern int sceAppInstUtilTerminate(void);
-extern int sceAppInstUtilAppInstallAll(void *reserved);
 
 /* Elevated Sony system AuthID required by SceAppInstUtil */
 #define PS5_APPINST_AUTHID 0x4801000000000013ULL
+
+typedef int (*tile_load_start_fn)(const char *, size_t, const void *, uint32_t, void *, int *);
+typedef int (*tile_sysmod_load_fn)(uint32_t);
+typedef int (*tile_appinst_init_fn)(void);
+typedef int (*tile_appinst_term_fn)(void);
+typedef int (*tile_appinst_install_all_fn)(void *);
+
+/* Runtime-only SPRX loader: NEVER add libSceIpmi or libSceAppInstUtil to DT_NEEDED. */
+static uint32_t tile_load_system_sprx(const char *name, uint32_t sysmod_id) {
+    uint32_t handle = 0;
+    if (kernel_dynlib_handle(-1, name, &handle) == 0 && handle != 0) {
+        return handle;
+    }
+
+    /* Try sceSysmoduleLoadModuleInternal if libSceSysmodule.sprx is already present */
+    uint32_t sysmod_h = 0;
+    if (sysmod_id != 0 &&
+        kernel_dynlib_handle(-1, "libSceSysmodule.sprx", &sysmod_h) == 0 && sysmod_h != 0) {
+        tile_sysmod_load_fn sys_load = (tile_sysmod_load_fn)
+            kernel_dynlib_dlsym(-1, sysmod_h, "sceSysmoduleLoadModuleInternal");
+        if (sys_load) {
+            int src = sys_load(sysmod_id);
+            LOG_INFO("TILE", "sceSysmoduleLoadModuleInternal(0x%08x) rc=0x%08x",
+                     (unsigned)sysmod_id, (unsigned)src);
+        }
+    }
+
+    if (kernel_dynlib_handle(-1, name, &handle) == 0 && handle != 0) {
+        return handle;
+    }
+
+    /* Resolve sceKernelLoadStartModule dynamically from libkernel */
+    uint32_t lk = 0x1u;
+    if (!kernel_dynlib_dlsym(-1, lk, "sceKernelLoadStartModule")) {
+        lk = 0x2001u;
+    }
+    tile_load_start_fn load_fn = (tile_load_start_fn)
+        kernel_dynlib_dlsym(-1, lk, "sceKernelLoadStartModule");
+    if (load_fn) {
+        char path[160];
+        snprintf(path, sizeof(path), "/system/common/lib/%s", name);
+        int res = -1;
+        int rc = load_fn(path, 0, NULL, 0, NULL, &res);
+        LOG_INFO("TILE", "sceKernelLoadStartModule(%s) rc=0x%08x res=0x%08x",
+                 name, (unsigned)rc, (unsigned)res);
+    }
+
+    if (kernel_dynlib_handle(-1, name, &handle) == 0 && handle != 0) {
+        return handle;
+    }
+
+    void *dl = dlopen(name, RTLD_LAZY);
+    if (dl && kernel_dynlib_handle(-1, name, &handle) == 0 && handle != 0) {
+        return handle;
+    }
+    return 0;
+}
 #endif
 
 static bool file_matches_bytes(const char *path, const uint8_t *expected, size_t expected_size) {
@@ -166,6 +218,7 @@ media_tile_status_t media_tile_ensure_installed_at(const char *app_root,
     uint64_t orig_authid = kernel_get_ucred_authid(self_pid);
     bool authid_changed = false;
     bool appinst_inited = false;
+    tile_appinst_term_fn appinst_term = NULL;
 
     if (kernel_set_ucred_authid(self_pid, PS5_APPINST_AUTHID) == 0) {
         authid_changed = true;
@@ -174,7 +227,31 @@ media_tile_status_t media_tile_ensure_installed_at(const char *app_root,
         goto cleanup;
     }
 
-    int err = sceAppInstUtilInitialize();
+    /* CRITICAL load order: libSceIpmi.sprx MUST be loaded BEFORE libSceAppInstUtil.sprx */
+    if (tile_load_system_sprx("libSceIpmi.sprx", 0x8000001du) == 0) {
+        LOG_WARN("TILE", "Non-fatal: failed loading libSceIpmi.sprx at runtime");
+        goto cleanup;
+    }
+
+    uint32_t appinst_h = tile_load_system_sprx("libSceAppInstUtil.sprx", 0x80000014u);
+    if (appinst_h == 0) {
+        LOG_WARN("TILE", "Non-fatal: failed loading libSceAppInstUtil.sprx at runtime");
+        goto cleanup;
+    }
+
+    tile_appinst_init_fn appinst_init = (tile_appinst_init_fn)
+        kernel_dynlib_dlsym(-1, appinst_h, "sceAppInstUtilInitialize");
+    appinst_term = (tile_appinst_term_fn)
+        kernel_dynlib_dlsym(-1, appinst_h, "sceAppInstUtilTerminate");
+    tile_appinst_install_all_fn appinst_install_all = (tile_appinst_install_all_fn)
+        kernel_dynlib_dlsym(-1, appinst_h, "sceAppInstUtilAppInstallAll");
+
+    if (!appinst_init || !appinst_term || !appinst_install_all) {
+        LOG_WARN("TILE", "Non-fatal: failed resolving AppInstUtil symbols dynamically");
+        goto cleanup;
+    }
+
+    int err = appinst_init();
     if (err != 0) {
         LOG_WARN("TILE", "Non-fatal: sceAppInstUtilInitialize failed: 0x%08x", (unsigned)err);
         goto cleanup;
@@ -186,21 +263,18 @@ media_tile_status_t media_tile_ensure_installed_at(const char *app_root,
 
     if (fw >= 0x12000000u) {
         /* FW >= 12.00 (including 14.23): sceAppInstUtilAppInstallAll(NULL) only */
-        err = sceAppInstUtilAppInstallAll(NULL);
+        err = appinst_install_all(NULL);
     } else {
         /* Legacy FW < 12.00 fallback via dynamic NID lookup (never statically imported) */
-        int (*install_title_dir)(const char *, const char *, void *) = NULL;
-        uint32_t handle = 0;
-        if (kernel_dynlib_handle(-1, "libSceAppInstUtil.sprx", &handle) == 0 && handle) {
-            install_title_dir = (int (*)(const char *, const char *, void *))
-                kernel_dynlib_resolve(-1, handle, "Wudg3Xe3heE");
-        }
+        int (*install_title_dir)(const char *, const char *, void *) =
+            (int (*)(const char *, const char *, void *))
+                kernel_dynlib_resolve(-1, appinst_h, "Wudg3Xe3heE");
         if (install_title_dir) {
             char dir_slash[PLAYDEN_PATH_MAX + 2];
             snprintf(dir_slash, sizeof(dir_slash), "%s/", app_root);
             err = install_title_dir(PLAYDEN_TITLE_ID, dir_slash, NULL);
         } else {
-            err = sceAppInstUtilAppInstallAll(NULL);
+            err = appinst_install_all(NULL);
         }
     }
 
@@ -213,8 +287,8 @@ media_tile_status_t media_tile_ensure_installed_at(const char *app_root,
     status = MEDIA_TILE_OK_INSTALLED;
 
 cleanup:
-    if (appinst_inited) {
-        (void)sceAppInstUtilTerminate();
+    if (appinst_inited && appinst_term) {
+        (void)appinst_term();
     }
     if (authid_changed && orig_authid != 0) {
         if (kernel_set_ucred_authid(self_pid, orig_authid) != 0) {

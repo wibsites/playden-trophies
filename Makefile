@@ -68,16 +68,22 @@ $(EMBEDDED_H) $(EMBEDDED_C): scripts/gen_web_assets.py assets/param.json assets/
 		--source $(EMBEDDED_C)
 
 # =========================================================================
-# PS5 Payload Target (requires PS5_PAYLOAD_SDK from latest ps5-payload-dev/sdk)
+# PS5 Payload Target (requires PS5_PAYLOAD_SDK built with clang-18 / lld-18)
 # =========================================================================
 PS5_PAYLOAD_SDK ?= /opt/ps5-payload-sdk
+export LLVM_CONFIG ?= llvm-config-18
 PS5_CC    := $(PS5_PAYLOAD_SDK)/bin/prospero-clang
 PS5_STRIP := $(PS5_PAYLOAD_SDK)/bin/prospero-strip
 
 PS5_CFLAGS_BASE := -O2 -ffunction-sections -fdata-sections $(COMMON_INCLUDES) \
                    -DPLAYDEN_PLATFORM_PS5=1 -D_BSD_SOURCE -D_DEFAULT_SOURCE
 PS5_LDFLAGS     := -Wl,--gc-sections
-PS5_LIBS        := -lkernel_sys -lSceAppInstUtil -lSceUserService -lSceNetCtl -lpthread
+# Keep DT_NEEDED strictly minimal (only prospero-clang defaults: libkernel_web,
+# libSceLibcInternal, libSceNet). NEVER link AppInstUtil/Avcap2/ResourceArbitrator/Ipmi/
+# UserService/NetCtl statically — optional SPRXs are loaded at runtime only.
+PS5_LIBS        :=
+
+ELF_DEBUG := playden-trophies-debug.elf
 
 PS5_APP_OBJS := $(patsubst %.c,$(PS5_OBJ_DIR)/%.o,$(APP_SRCS) $(EMBEDDED_C))
 PS5_TP_OBJS  := $(patsubst %.c,$(PS5_OBJ_DIR)/%.o,$(THIRD_PARTY_SRCS))
@@ -95,9 +101,11 @@ $(PS5_OBJ_DIR)/third_party/%.o: third_party/%.c
 	@mkdir -p $(dir $@)
 	$(PS5_CC) $(PS5_CFLAGS_BASE) $(TP_WARN_FLAGS) $(SQLITE_DEFS) -c $< -o $@
 
+# Keep unstripped ELF (with .symtab and .comment intact for FW 14.23 verification)
+# and also emit playden-trophies-debug.elf alongside playden-trophies.elf.
 $(ELF): $(PS5_APP_OBJS) $(PS5_TP_OBJS)
 	$(PS5_CC) $(PS5_LDFLAGS) -o $@ $^ $(PS5_LIBS)
-	$(PS5_STRIP) $@
+	cp -f $@ $(ELF_DEBUG)
 
 # =========================================================================
 # Linux Host Unit Tests (runs in CI and local development)
@@ -167,7 +175,7 @@ test: test-gate2 test-gate3 test-gate4 test-selftest
 
 .PHONY: clean distclean
 clean:
-	rm -rf $(BUILD_DIR) $(TEST_BIN_DIR) $(ELF) $(EMBEDDED_H) $(EMBEDDED_C)
+	rm -rf $(BUILD_DIR) $(TEST_BIN_DIR) $(ELF) $(ELF_DEBUG) $(EMBEDDED_H) $(EMBEDDED_C)
 
 distclean: clean
 	rm -f assets/trophy.wav assets/icon0.png

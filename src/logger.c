@@ -103,6 +103,7 @@ void logger_log(log_level_t level, const char *tag, const char *fmt, ...) {
         FILE *f = fopen(g_log_path, "a");
         if (f) {
             fprintf(f, "[%s] [%s] [%s] %s\n", ts, lvl, safe_tag, msg);
+            (void)fflush(f);
             fclose(f);
         }
     }

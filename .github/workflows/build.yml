@@ -21,11 +21,18 @@ jobs:
       - name: Checkout Playden Trophies
         uses: actions/checkout@v4
 
-      - name: Install Toolchain Prerequisites
+      - name: Install Toolchain Prerequisites (Strict clang-18 / lld-18 / llvm-18)
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             clang-18 lld-18 llvm-18 build-essential python3 git binutils
+          llvm-config-18 --version | grep -q "^18\."
+          clang-18 --version | grep -q "clang version 18\."
+          ld.lld-18 --version | grep -q "18\."
+          echo "Verified toolchain:"
+          llvm-config-18 --version
+          clang-18 --version | head -n 1
+          ld.lld-18 --version | head -n 1
 
       - name: Resolve Latest ps5-payload-dev/sdk Commit (FW 14.00-14.42 Support)
         id: sdk-ref
@@ -34,21 +41,25 @@ jobs:
           echo "sha=${SDK_SHA}" >> "$GITHUB_OUTPUT"
           echo "Resolved ps5-payload-dev/sdk HEAD: ${SDK_SHA}"
 
-      - name: Cache Built ps5-payload-dev/sdk
+      - name: Cache Built ps5-payload-dev/sdk (clang-18)
         id: sdk-cache
         uses: actions/cache@v4
         with:
           path: ${{ runner.tool_cache }}/ps5-payload-sdk
-          key: ps5-payload-sdk-${{ runner.os }}-clang18-${{ steps.sdk-ref.outputs.sha }}
+          key: ps5-payload-sdk-${{ runner.os }}-v2-clang18-${{ steps.sdk-ref.outputs.sha }}
 
-      - name: Build ps5-payload-dev/sdk from Source (Pure C, No libcxx)
+      - name: Build ps5-payload-dev/sdk from Source (Strict clang-18 / lld-18)
         if: steps.sdk-cache.outputs.cache-hit != 'true'
         env:
           PS5_PAYLOAD_SDK: ${{ runner.tool_cache }}/ps5-payload-sdk
+          LLVM_CONFIG: llvm-config-18
         run: |
           git clone --depth 1 https://github.com/ps5-payload-dev/sdk.git /tmp/ps5-payload-sdk-src
           make -C /tmp/ps5-payload-sdk-src LLVM_CONFIG=llvm-config-18 DESTDIR="${PS5_PAYLOAD_SDK}" install
           rm -rf /tmp/ps5-payload-sdk-src
+          echo "=== Verify crt1.o compiler & __kernel_init ==="
+          readelf -p .comment "${PS5_PAYLOAD_SDK}/target/lib/crt1.o"
+          readelf -Ws "${PS5_PAYLOAD_SDK}/target/lib/crt1.o" | grep "__kernel_init"
           ls -la "${PS5_PAYLOAD_SDK}/bin"
 
       - name: Generate Assets (trophy.wav, 512x512 icon0.png, Embedded C Header)
@@ -65,27 +76,74 @@ jobs:
         run: |
           make test HOST_CC=clang-18
 
-      - name: Cross-Compile playden-trophies.elf for PS5 (FW 14.23)
+      - name: Cross-Compile playden-trophies.elf for PS5 (FW 14.23, Strict clang-18)
         env:
           PS5_PAYLOAD_SDK: ${{ runner.tool_cache }}/ps5-payload-sdk
+          LLVM_CONFIG: llvm-config-18
         run: |
-          make ps5 PS5_PAYLOAD_SDK="${PS5_PAYLOAD_SDK}"
+          echo "=== Active prospero toolchain ==="
+          "${PS5_PAYLOAD_SDK}/bin/prospero-llvm-config" --version | grep -q "^18\."
+          "${PS5_PAYLOAD_SDK}/bin/prospero-clang" --version | head -n 2
+          "${PS5_PAYLOAD_SDK}/bin/ld.lld" --version | head -n 1
+          "${PS5_PAYLOAD_SDK}/bin/ld.lld" --version | grep -q "18\."
+          make ps5 PS5_PAYLOAD_SDK="${PS5_PAYLOAD_SDK}" LLVM_CONFIG=llvm-config-18
           file playden-trophies.elf
-          ls -lh playden-trophies.elf
+          ls -lh playden-trophies.elf playden-trophies-debug.elf
           sha256sum playden-trophies.elf > playden-trophies.elf.sha256
           cat playden-trophies.elf.sha256
 
-      - name: Verify ELF Safety (No Removed FW>=12.00 AppInstUtil Symbols, No libcxx)
+      - name: Verify ELF Safety & FW 14.23 Requirements (Hard-Fail Gates)
         run: |
-          if readelf -Ws playden-trophies.elf | grep -q "sceAppInstUtilAppInstallTitleDir"; then
+          set -euo pipefail
+
+          echo "=== [CHECK 1] .comment must contain ONLY clang version 18. ==="
+          readelf -p .comment playden-trophies.elf
+          if ! readelf -p .comment playden-trophies.elf | grep -q "clang version 18\."; then
+            echo "ERROR: .comment is missing 'clang version 18.'!"
+            exit 1
+          fi
+          if readelf -p .comment playden-trophies.elf | grep -qE "clang version (1[0-79]|2[0-9])\."; then
+            echo "ERROR: Non-18 clang version detected in .comment!"
+            exit 1
+          fi
+
+          echo "=== [CHECK 2] __kernel_init size in unstripped ELF must be >= 3800 bytes ==="
+          readelf -Ws playden-trophies-debug.elf | grep -E "Symbol table|__kernel_init"
+          python3 - <<'PY'
+          import subprocess, sys
+          out = subprocess.check_output(["readelf", "-Ws", "playden-trophies-debug.elf"], text=True)
+          size = None
+          for line in out.splitlines():
+              parts = line.split()
+              if len(parts) >= 8 and parts[7] == "__kernel_init":
+                  size = int(parts[2], 0)
+                  print("MATCHED:", line)
+                  break
+          if size is None:
+              print("ERROR: __kernel_init symbol not found in playden-trophies-debug.elf!")
+              sys.exit(1)
+          print(f"__kernel_init exact size = {size} bytes")
+          if size < 3800:
+              print(f"ERROR: __kernel_init size ({size}) is less than required 3800 bytes!")
+              sys.exit(1)
+          PY
+
+          echo "=== [CHECK 3] DT_NEEDED must contain ZERO optional/forbidden libraries ==="
+          readelf -d playden-trophies.elf
+          NEEDED_LINES=$(readelf -d playden-trophies.elf | grep "(NEEDED)" || true)
+          if echo "${NEEDED_LINES}" | grep -qiE "libSceAppInstUtil|libSceAvcap2|libSceResourceArbitrator|libSceIpmi|libSceUserService|libSceNetCtl|libc\+\+|libstdc\+\+"; then
+            echo "ERROR: Forbidden or optional SPRX found in DT_NEEDED!"
+            exit 1
+          fi
+
+          echo "=== [CHECK 4] Dynamic UND symbols audit (no removed FW>=12.00 AppInstUtil) ==="
+          readelf --dyn-syms playden-trophies.elf | grep " UND "
+          if readelf --dyn-syms playden-trophies.elf | grep -q "sceAppInstUtilAppInstallTitleDir"; then
             echo "ERROR: Forbidden symbol sceAppInstUtilAppInstallTitleDir imported!"
             exit 1
           fi
-          if readelf -d playden-trophies.elf | grep -qiE "libc\+\+|libstdc\+\+"; then
-            echo "ERROR: C++ runtime detected! Pure C only is required."
-            exit 1
-          fi
-          echo "ELF verification passed cleanly."
+
+          echo "ALL FW 14.23 ELF safety checks passed 100%."
 
       - name: Upload Build Artifacts
         uses: actions/upload-artifact@v4
@@ -93,6 +151,7 @@ jobs:
           name: playden-trophies-ps5
           path: |
             playden-trophies.elf
+            playden-trophies-debug.elf
             playden-trophies.elf.sha256
             assets/trophy.wav
             assets/icon0.png
@@ -109,20 +168,22 @@ jobs:
             --version "${TAG_NAME}" \
             --github-repo "${GITHUB_REPOSITORY}"
 
-          # Publish playden-trophies.elf, checksum, and updated repo.json to GitHub Release
+          # Publish playden-trophies.elf, debug ELF, checksum, and updated repo.json to GitHub Release
           if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
             gh release upload "${TAG_NAME}" \
               playden-trophies.elf \
+              playden-trophies-debug.elf \
               playden-trophies.elf.sha256 \
               repo.json \
               --clobber
           else
             gh release create "${TAG_NAME}" \
               playden-trophies.elf \
+              playden-trophies-debug.elf \
               playden-trophies.elf.sha256 \
               repo.json \
               --title "Playden Trophies ${TAG_NAME}" \
-              --notes "Native PS5 (FW 14.23) Playden Trophies payload. Built from source via ps5-payload-dev/sdk."
+              --notes "Native PS5 (FW 14.23) Playden Trophies payload. Built strictly with clang-18/lld-18 via ps5-payload-dev/sdk, clean DT_NEEDED, boot_ok.txt proof & capture OFF default."
           fi
 
           # Push updated repo.json back to default branch so Payload Manager always fetches latest SHA-256

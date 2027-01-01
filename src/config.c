@@ -85,28 +85,29 @@ const char *capture_mode_to_str(capture_mode_t mode) {
         case CAPTURE_MODE_SCREENSHOT_ONLY: return "screenshot_only";
         case CAPTURE_MODE_GOLD_PLAT_ONLY:  return "gold_platinum_only";
         case CAPTURE_MODE_OFF:             return "off";
-        default:                           return "video_15s";
+        default:                           return "off";
     }
 }
 
 capture_mode_t capture_mode_from_str(const char *str) {
-    if (!str) return CAPTURE_MODE_VIDEO_15S;
+    if (!str) return CAPTURE_MODE_OFF;
     if (strcmp(str, "video_15s") == 0)          return CAPTURE_MODE_VIDEO_15S;
     if (strcmp(str, "video_10s") == 0)          return CAPTURE_MODE_VIDEO_10S;
     if (strcmp(str, "screenshot_only") == 0)    return CAPTURE_MODE_SCREENSHOT_ONLY;
     if (strcmp(str, "gold_platinum_only") == 0) return CAPTURE_MODE_GOLD_PLAT_ONLY;
     if (strcmp(str, "off") == 0)                return CAPTURE_MODE_OFF;
-    return CAPTURE_MODE_VIDEO_15S;
+    return CAPTURE_MODE_OFF;
 }
 
 void config_set_defaults(playden_config_t *cfg) {
     if (!cfg) return;
     memset(cfg, 0, sizeof(*cfg));
 
-    cfg->capture_mode = CAPTURE_MODE_VIDEO_15S;
+    /* Safe FW 14.23 defaults: capture OFF until user enables it, and no auto media_tile at boot */
+    cfg->capture_mode = CAPTURE_MODE_OFF;
     cfg->clip_duration_sec = 15;
-    cfg->capture_enabled = true;
-    cfg->auto_install_tile = true;
+    cfg->capture_enabled = false;
+    cfg->auto_install_tile = false;
     cfg->watcher_interval_ms = PLAYDEN_WATCHER_INTERVAL_MS;
 
     snprintf(cfg->scan_paths[0], PLAYDEN_PATH_MAX, "%s", PLAYDEN_ROOT_BOTTLES);
