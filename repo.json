@@ -5,14 +5,14 @@
       "id": "playden-trophies",
       "name": "Playden Trophies",
       "filename": "playden-trophies.elf",
-      "url": "https://github.com/wibsites/playden-trophies/releases/download/v1.0.1/playden-trophies.elf",
+      "url": "https://github.com/wibsites/playden-trophies/releases/download/v1.1.0/playden-trophies.elf",
       "source": "https://github.com/wibsites/playden-trophies/releases",
-      "source_direct": "https://github.com/wibsites/playden-trophies/releases/download/v1.0.1/playden-trophies.elf",
+      "source_direct": "https://github.com/wibsites/playden-trophies/releases/download/v1.1.0/playden-trophies.elf",
       "description": "PS5-native Trophy tracker, permanent archive, OS notifications, hardware MP4 moment capture (libSceAvcap2 FW 14.23), and Media Tab UI for Playden (gbe_fork) PC games.",
       "last_update": "2027-01-01",
-      "version": "1.0.1",
+      "version": "1.1.0",
       "category": "Utilities",
-      "checksum": "efe1ae86a1694d44b15fb09172fc5ff143b56a56c12334ed27ca6d16e49eecc0",
+      "checksum": "78fb4f053fc6e243c1701ab2f8d3dc14c15ed4d30dbe2dd3a6942deecfc95edd",
       "author": "Playden Trophies"
     }
   ]
