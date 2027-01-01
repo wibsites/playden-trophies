@@ -1,0 +1,14 @@
+{
+    "titleId": "PLDT00001",
+    "applicationCategoryType": 65536,
+    "deeplinkUri": "http://127.0.0.1:8190/",
+    "localizedParameters": {
+        "defaultLanguage": "en-US",
+        "en-US": {
+            "titleName": "Playden Trophies"
+        },
+        "ar-AE": {
+            "titleName": "Playden Trophies"
+        }
+    }
+}

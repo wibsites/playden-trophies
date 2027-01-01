@@ -1,0 +1,25 @@
+# Build outputs
+*.o
+*.elf
+*.sha256
+build/
+playden-trophies.elf
+
+# Generated C asset bundles (regenerated during build)
+include/embedded_assets.h
+src/embedded_assets.c
+
+# Host test binaries & temporary fixtures
+tests/bin/
+tests/tmp_*
+*.db
+*.db-journal
+*.zip
+*.mp4
+*.log
+
+# Editor / OS
+.DS_Store
+*.swp
+*~
+.vscode/

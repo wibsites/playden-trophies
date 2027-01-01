@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>Playden Trophies</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="bg-aurora" aria-hidden="true"></div>
+
+  <!-- Top PS5 Trophy Profile Header -->
+  <header class="top-bar" role="banner">
+    <div class="top-bar-inner">
+      <div class="brand-profile">
+        <button id="btn-home" class="brand-btn focusable" type="button" title="الرئيسية">
+          <span class="level-crest" id="profile-level-crest">
+            <svg class="crest-svg" viewBox="0 0 48 48" aria-hidden="true">
+              <defs>
+                <linearGradient id="crestGold" x1="0" y1="0" x2="1" y2="1">
+                  <stop offset="0%" stop-color="#ffe082"/>
+                  <stop offset="100%" stop-color="#d4961a"/>
+                </linearGradient>
+              </defs>
+              <polygon points="24,3 43,14 43,34 24,45 5,34 5,14" fill="rgba(18,38,82,0.85)" stroke="url(#crestGold)" stroke-width="2.5"/>
+            </svg>
+            <span class="level-num" id="profile-level">1</span>
+          </span>
+          <div class="level-meta">
+            <div class="level-title-row">
+              <span class="app-title">تروفيز Playden</span>
+              <span class="level-pct" id="profile-level-pct">0%</span>
+            </div>
+            <div class="level-progress-track">
+              <div class="level-progress-fill" id="profile-level-bar" style="width:0%"></div>
+            </div>
+          </div>
+        </button>
+
+        <div class="grade-totals" aria-label="ملخص التروفيز">
+          <div class="grade-pill platinum" title="بلاتيني">
+            <span class="trophy-ico" data-grade="platinum"></span>
+            <span class="grade-val" id="total-platinum">0</span>
+          </div>
+          <div class="grade-pill gold" title="ذهبي">
+            <span class="trophy-ico" data-grade="gold"></span>
+            <span class="grade-val" id="total-gold">0</span>
+          </div>
+          <div class="grade-pill silver" title="فضي">
+            <span class="trophy-ico" data-grade="silver"></span>
+            <span class="grade-val" id="total-silver">0</span>
+          </div>
+          <div class="grade-pill bronze" title="برونزي">
+            <span class="trophy-ico" data-grade="bronze"></span>
+            <span class="grade-val" id="total-bronze">0</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="top-actions">
+        <button id="btn-qr" class="icon-btn focusable" type="button" title="فتح من الجوال (QR)">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <rect x="3" y="3" width="7" height="7" rx="1"/>
+            <rect x="14" y="3" width="7" height="7" rx="1"/>
+            <rect x="3" y="14" width="7" height="7" rx="1"/>
+            <path d="M14 14h3v3h-3zM19 14h2v2M14 19h2v2M19 19h2v2"/>
+          </svg>
+          <span>الجوال QR</span>
+        </button>
+        <button id="btn-settings" class="icon-btn focusable" type="button" title="الإعدادات">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <circle cx="12" cy="12" r="3"/>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"/>
+          </svg>
+          <span>الإعدادات</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="main-container" role="main">
+    <!-- View 1: Games List -->
+    <section id="view-games" class="view active">
+      <div class="section-head">
+        <div>
+          <h1 class="page-title">الألعاب</h1>
+          <p class="page-sub" id="games-subtitle">مرتّبة بآخر تروفي تم الحصول عليه</p>
+        </div>
+        <button id="btn-rescan-top" class="ghost-btn focusable" type="button">تحديث القائمة</button>
+      </div>
+      <div id="games-grid" class="games-grid"></div>
+      <div id="games-empty" class="empty-state hidden">
+        <div class="empty-icon">
+          <span class="trophy-ico large" data-grade="gold"></span>
+        </div>
+        <h2>لا توجد ألعاب Playden مسجّلة بعد</h2>
+        <p>تأكّد من وجود ملفات <code>steam_settings/achievements.json</code> داخل مجلدات ألعاب Playden أو أضف مساراً مخصصاً من الإعدادات.</p>
+      </div>
+    </section>
+
+    <!-- View 2: Game Trophy Detail -->
+    <section id="view-game-detail" class="view hidden">
+      <div class="detail-nav">
+        <button id="btn-back-games" class="ghost-btn focusable" type="button">&#8594; العودة للألعاب</button>
+      </div>
+
+      <div class="game-hero glass-card" id="game-hero"></div>
+
+      <div id="platinum-banner-wrap" class="hidden"></div>
+
+      <div class="trophy-section" id="unlocked-section">
+        <h2 class="group-title">التروفيز المفتوحة <span class="count-badge" id="unlocked-count-badge">0</span></h2>
+        <div id="unlocked-list" class="trophy-list"></div>
+      </div>
+
+      <div class="trophy-section" id="locked-section">
+        <h2 class="group-title">التروفيز المقفلة <span class="count-badge" id="locked-count-badge">0</span></h2>
+        <div id="locked-list" class="trophy-list"></div>
+      </div>
+    </section>
+
+    <!-- View 3: Settings (Sony PS5 Captures Style) -->
+    <section id="view-settings" class="view hidden">
+      <div class="detail-nav">
+        <button id="btn-back-from-settings" class="ghost-btn focusable" type="button">&#8594; العودة للألعاب</button>
+        <h1 class="page-title">إعدادات التروفيز والتصوير</h1>
+      </div>
+
+      <div class="settings-grid">
+        <!-- Capture Settings Card -->
+        <div class="glass-card settings-card">
+          <h2 class="card-title">التقاط لحظة فتح التروفي</h2>
+          <p class="card-desc">يلتقط تلقائياً لحظة فتح التروفي عبر مشفّر الهاردوير في PS5 (بدون تأثير على الفريمات).</p>
+
+          <label class="field-label" for="sel-capture-mode">وضع التصوير التلقائي</label>
+          <select id="sel-capture-mode" class="select-input focusable">
+            <option value="video_15s">فيديو 15 ثانية + لقطة (كل التروفيز)</option>
+            <option value="video_10s">فيديو 10 ثوانٍ + لقطة (كل التروفيز)</option>
+            <option value="screenshot_only">لقطة شاشة فقط (بدون فيديو)</option>
+            <option value="gold_platinum_only">فيديو للذهبي والبلاتيني فقط + لقطة للباقي</option>
+            <option value="off">إيقاف التصوير (تحرير الموارد بالكامل)</option>
+          </select>
+
+          <div class="status-box" id="avcap-status-box">
+            <div class="status-row">
+              <span class="status-dot" id="avcap-dot"></span>
+              <strong id="avcap-code">جاري الفحص...</strong>
+            </div>
+            <p class="status-reason" id="avcap-reason"></p>
+            <p class="storage-info" id="storage-info"></p>
+          </div>
+
+          <div class="notice-120hz">
+            <strong>ملاحظة 120Hz:</strong> إذا كان خيار 120Hz مفعّلاً في إعدادات شاشة PS5 وواجهت توقفاً مؤقتاً في التصوير داخل ألعاب 120Hz، سيستمر تسجيل التروفيز وإشعاراتها بشكل طبيعي دون أي انقطاع، أو يمكنك إيقاف 120Hz من إعدادات PS5 لتصوير مستمر.
+          </div>
+        </div>
+
+        <!-- Trophy Sound & Backup Card -->
+        <div class="glass-card settings-card">
+          <h2 class="card-title">صوت التروفي والنسخ الاحتياطي</h2>
+
+          <div class="action-block">
+            <p class="card-desc">نسخ صوت التروفي إلى مجلدات <code>gbe_fork</code> لألعاب Playden المثبتة (يأخذ نسخة احتياطية <code>.bak</code> تلقائياً قبل النسخ).</p>
+            <button id="btn-install-sound" class="primary-btn focusable" type="button">تفعيل صوت التروفي داخل ألعاب Playden</button>
+            <div class="action-msg" id="sound-msg"></div>
+          </div>
+
+          <hr class="divider">
+
+          <div class="action-block">
+            <h3 class="sub-title">حفظ واستعادة الأرشيف الدائم</h3>
+            <p class="card-desc">احفظ نسخة احتياطية ليبقى أرشيفك وصورك ومقاطعك معك بعد سنة حتى لو تغيّر الجهاز.</p>
+            <div class="btn-stack">
+              <a class="secondary-btn focusable" href="/api/backup?mode=lite" download="playden-trophies-lite.zip">تحميل نسخة احتياطية خفيفة (.zip بدون فيديو)</a>
+              <a class="secondary-btn focusable" href="/api/backup?mode=full" download="playden-trophies-full.zip">تحميل نسخة احتياطية كاملة (.zip شاملة الفيديو)</a>
+            </div>
+
+            <div class="restore-row">
+              <input id="file-restore" type="file" accept=".zip,application/zip" class="file-input focusable">
+              <button id="btn-restore" class="primary-btn focusable" type="button">استعادة من ملف (.zip)</button>
+            </div>
+            <div class="action-msg" id="restore-msg"></div>
+          </div>
+        </div>
+
+        <!-- Playden Paths & Health Card -->
+        <div class="glass-card settings-card">
+          <h2 class="card-title">فحص صحة مسارات Playden</h2>
+          <p class="card-desc">مسارات البحث عن ألعاب Playden وملفات <code>steam_settings/achievements.json</code>:</p>
+          <div id="scan-paths-list" class="paths-list"></div>
+          <div class="add-path-row">
+            <input id="inp-custom-path" type="text" class="text-input focusable" placeholder="/data/my-pc-games" dir="ltr">
+            <button id="btn-add-path" class="secondary-btn focusable" type="button">إضافة مسار</button>
+          </div>
+          <div class="btn-row">
+            <button id="btn-health-check" class="secondary-btn focusable" type="button">فحص المسارات الآن</button>
+            <button id="btn-rescan-settings" class="primary-btn focusable" type="button">إعادة مسح الألعاب</button>
+          </div>
+          <div id="health-report" class="health-report"></div>
+        </div>
+
+        <!-- app.log Viewer Card -->
+        <div class="glass-card settings-card">
+          <div class="log-head">
+            <h2 class="card-title">سجل التشخيص (app.log)</h2>
+            <button id="btn-refresh-log" class="ghost-btn focusable" type="button">تحديث السجل</button>
+          </div>
+          <pre id="log-viewer" class="log-viewer" dir="ltr">اضغط «تحديث السجل» لعرض آخر السطور...</pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Modal: Unlocked Trophy Moment (Video / Snapshot Viewer) -->
+  <div id="modal-trophy" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card glass-card">
+      <div class="modal-head">
+        <div class="modal-title-group">
+          <span id="modal-trophy-grade-ico" class="trophy-ico"></span>
+          <div>
+            <h3 id="modal-trophy-name"></h3>
+            <p id="modal-trophy-meta" class="modal-sub"></p>
+          </div>
+        </div>
+        <button id="btn-close-trophy-modal" class="icon-btn focusable" type="button" aria-label="إغلاق">&#10005;</button>
+      </div>
+      <p id="modal-trophy-desc" class="modal-desc"></p>
+      <div id="modal-media-area" class="modal-media-area"></div>
+      <div id="modal-media-actions" class="modal-actions"></div>
+    </div>
+  </div>
+
+  <!-- Modal: Mobile QR Code -->
+  <div id="modal-qr" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card glass-card qr-modal-card">
+      <div class="modal-head">
+        <h3>افتح Playden Trophies من جوالك</h3>
+        <button id="btn-close-qr-modal" class="icon-btn focusable" type="button" aria-label="إغلاق">&#10005;</button>
+      </div>
+      <p class="card-desc">امسح الرمز بكاميرا الجوال (على نفس شبكة الواي فاي) لتصفّح التروفيز وتحميل المقاطع والنسخ الاحتياطية:</p>
+      <div class="qr-box">
+        <canvas id="qr-canvas" width="240" height="240"></canvas>
+      </div>
+      <div class="qr-url" id="qr-url-text" dir="ltr"></div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

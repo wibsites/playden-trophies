@@ -1,0 +1,142 @@
+name: Build & Release Playden Trophies (PS5 FW 14.23)
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main, master ]
+  release:
+    types: [ published ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  PS5_PAYLOAD_SDK: ${{ runner.tool_cache }}/ps5-payload-sdk
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Playden Trophies
+        uses: actions/checkout@v4
+
+      - name: Install Toolchain Prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-18 lld-18 llvm-18 build-essential python3 git binutils
+
+      - name: Resolve Latest ps5-payload-dev/sdk Commit (FW 14.00-14.42 Support)
+        id: sdk-ref
+        run: |
+          SDK_SHA=$(git ls-remote https://github.com/ps5-payload-dev/sdk.git HEAD | awk '{print $1}')
+          echo "sha=${SDK_SHA}" >> "$GITHUB_OUTPUT"
+          echo "Resolved ps5-payload-dev/sdk HEAD: ${SDK_SHA}"
+
+      - name: Cache Built ps5-payload-dev/sdk
+        id: sdk-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.PS5_PAYLOAD_SDK }}
+          key: ps5-payload-sdk-${{ runner.os }}-clang18-${{ steps.sdk-ref.outputs.sha }}
+
+      - name: Build ps5-payload-dev/sdk from Source (Pure C, No libcxx)
+        if: steps.sdk-cache.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 https://github.com/ps5-payload-dev/sdk.git /tmp/ps5-payload-sdk-src
+          make -C /tmp/ps5-payload-sdk-src LLVM_CONFIG=llvm-config-18 DESTDIR="${PS5_PAYLOAD_SDK}" install
+          rm -rf /tmp/ps5-payload-sdk-src
+          ls -la "${PS5_PAYLOAD_SDK}/bin"
+
+      - name: Generate Assets (trophy.wav, 512x512 icon0.png, Embedded C Header)
+        run: |
+          python3 scripts/gen_trophy_wav.py -o assets/trophy.wav
+          python3 scripts/gen_icon.py -o assets/icon0.png
+          python3 scripts/gen_web_assets.py \
+            --web-dir web \
+            --assets-dir assets \
+            --header include/embedded_assets.h \
+            --source src/embedded_assets.c
+
+      - name: Run Linux Unit Tests (Fail on Any Warning or Test Error)
+        run: |
+          make test HOST_CC=clang-18
+
+      - name: Cross-Compile playden-trophies.elf for PS5 (FW 14.23)
+        run: |
+          make ps5 PS5_PAYLOAD_SDK="${PS5_PAYLOAD_SDK}"
+          file playden-trophies.elf
+          ls -lh playden-trophies.elf
+          sha256sum playden-trophies.elf > playden-trophies.elf.sha256
+          cat playden-trophies.elf.sha256
+
+      - name: Verify ELF Safety (No Removed FW>=12.00 AppInstUtil Symbols, No libcxx)
+        run: |
+          if readelf -Ws playden-trophies.elf | grep -q "sceAppInstUtilAppInstallTitleDir"; then
+            echo "ERROR: Forbidden symbol sceAppInstUtilAppInstallTitleDir imported!"
+            exit 1
+          fi
+          if readelf -d playden-trophies.elf | grep -qiE "libc\+\+|libstdc\+\+"; then
+            echo "ERROR: C++ runtime detected! Pure C only is required."
+            exit 1
+          fi
+          echo "ELF verification passed cleanly."
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: playden-trophies-ps5
+          path: |
+            playden-trophies.elf
+            playden-trophies.elf.sha256
+            assets/trophy.wav
+            assets/icon0.png
+
+      - name: Update repo.json SHA-256 and Publish Release Assets
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG_NAME="${GITHUB_REF_NAME}"
+          python3 scripts/update_repo_json.py \
+            --elf playden-trophies.elf \
+            --repo-json repo.json \
+            --version "${TAG_NAME}" \
+            --github-repo "${GITHUB_REPOSITORY}"
+
+          # Publish playden-trophies.elf, checksum, and updated repo.json to GitHub Release
+          if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
+            gh release upload "${TAG_NAME}" \
+              playden-trophies.elf \
+              playden-trophies.elf.sha256 \
+              repo.json \
+              --clobber
+          else
+            gh release create "${TAG_NAME}" \
+              playden-trophies.elf \
+              playden-trophies.elf.sha256 \
+              repo.json \
+              --title "Playden Trophies ${TAG_NAME}" \
+              --notes "Native PS5 (FW 14.23) Playden Trophies payload. Built from source via ps5-payload-dev/sdk."
+          fi
+
+          # Push updated repo.json back to default branch so Payload Manager always fetches latest SHA-256
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          DEFAULT_BRANCH=$(gh repo view "${GITHUB_REPOSITORY}" --json defaultBranchRef -q .defaultBranchRef.name)
+          git fetch origin "${DEFAULT_BRANCH}"
+          git checkout -B "${DEFAULT_BRANCH}" "origin/${DEFAULT_BRANCH}"
+          python3 scripts/update_repo_json.py \
+            --elf playden-trophies.elf \
+            --repo-json repo.json \
+            --version "${TAG_NAME}" \
+            --github-repo "${GITHUB_REPOSITORY}"
+          if ! git diff --quiet repo.json; then
+            git add repo.json
+            git commit -m "chore(release): update repo.json SHA-256 for ${TAG_NAME} [skip ci]"
+            git push origin "${DEFAULT_BRANCH}"
+          fi
