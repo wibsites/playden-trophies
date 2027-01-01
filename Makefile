@@ -77,7 +77,7 @@ PS5_STRIP := $(PS5_PAYLOAD_SDK)/bin/prospero-strip
 PS5_CFLAGS_BASE := -O2 -ffunction-sections -fdata-sections $(COMMON_INCLUDES) \
                    -DPLAYDEN_PLATFORM_PS5=1 -D_BSD_SOURCE -D_DEFAULT_SOURCE
 PS5_LDFLAGS     := -Wl,--gc-sections
-PS5_LIBS        := -lkernel_sys -lSceAppInstUtil -lSceUserService -lSceNetCtl -lpthread -lm
+PS5_LIBS        := -lkernel_sys -lSceAppInstUtil -lSceUserService -lSceNetCtl -lpthread
 
 PS5_APP_OBJS := $(patsubst %.c,$(PS5_OBJ_DIR)/%.o,$(APP_SRCS) $(EMBEDDED_C))
 PS5_TP_OBJS  := $(patsubst %.c,$(PS5_OBJ_DIR)/%.o,$(THIRD_PARTY_SRCS))
