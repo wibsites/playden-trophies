@@ -13,12 +13,11 @@ on:
 permissions:
   contents: write
 
-env:
-  PS5_PAYLOAD_SDK: ${{ runner.tool_cache }}/ps5-payload-sdk
-
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
+    env:
+      PS5_PAYLOAD_SDK: ${{ runner.tool_cache }}/ps5-payload-sdk
 
     steps:
       - name: Checkout Playden Trophies
