@@ -13,8 +13,14 @@ typedef struct {
     bool capture_enabled;           /* quick capture toggle */
     bool auto_install_tile;         /* Media Tab shortcut PLDT00001 */
     int watcher_interval_ms;        /* default 1500 ms */
+    char steam_api_key[128];        /* optional Steam Web API key */
     char scan_paths[PLAYDEN_MAX_SCAN_PATHS][PLAYDEN_PATH_MAX];
     size_t scan_path_count;
+    /* Playden metadata & artwork roots (default to PS5 /data/playden/ & /data/homebrew) */
+    char playden_runtime_dir[PLAYDEN_PATH_MAX];
+    char playden_user_dir[PLAYDEN_PATH_MAX];
+    char playden_art_dir[PLAYDEN_PATH_MAX];
+    char homebrew_dir[PLAYDEN_PATH_MAX];
 } playden_config_t;
 
 /* Initialize persistent data paths and create directory hierarchy.

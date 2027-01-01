@@ -4,6 +4,7 @@
 #include "logger.h"
 #include "notify.h"
 #include "scanner.h"
+#include "steam_schema.h"
 
 #include "cJSON.h"
 #include "miniz.h"
@@ -1221,11 +1222,14 @@ static void handle_api_profile(web_server_t *srv, int fd, bool head_only) {
     cJSON_Delete(o);
 }
 
-static cJSON *game_to_json(const playden_paths_t *paths, const db_game_t *g) {
+static cJSON *game_to_json(const playden_paths_t *paths, const db_game_t *g,
+                           bool schema_ready, const char *steam_settings_dir) {
     cJSON *o = cJSON_CreateObject();
     cJSON_AddStringToObject(o, "app_id", g->app_id);
     cJSON_AddStringToObject(o, "title", g->title);
     cJSON_AddStringToObject(o, "status", g->status);
+    cJSON_AddBoolToObject(o, "schema_ready", schema_ready);
+    cJSON_AddStringToObject(o, "steam_settings_dir", steam_settings_dir ? steam_settings_dir : "");
     cJSON_AddNumberToObject(o, "total_count", g->total_count);
     cJSON_AddNumberToObject(o, "unlocked_count", g->unlocked_count);
     int pct = (g->total_count > 0) ? ((g->unlocked_count * 100) / g->total_count) : 0;
@@ -1275,11 +1279,30 @@ static void handle_api_games_list(web_server_t *srv, int fd, bool head_only) {
         return;
     }
 
+    /* Run a single scan snapshot to report accurate live schema_ready status */
+    scanner_result_t live;
+    memset(&live, 0, sizeof(live));
+    bool have_live = (scanner_scan_all(srv->cfg, &live) == 0);
+
     cJSON *root = cJSON_CreateObject();
     cJSON *arr = cJSON_AddArrayToObject(root, "games");
     for (size_t i = 0; i < count; i++) {
-        cJSON_AddItemToArray(arr, game_to_json(&srv->paths, &games[i]));
+        bool ready = (strcmp(games[i].status, "archived") == 0 && games[i].total_count > 0);
+        const char *sdir = "";
+        if (have_live) {
+            for (size_t j = 0; j < live.count; j++) {
+                if (strcmp(live.games[j].app_id, games[i].app_id) == 0) {
+                    sdir = live.games[j].steam_settings_dir;
+                    if (live.games[j].has_schema && games[i].total_count > 0) {
+                        ready = true;
+                    }
+                    break;
+                }
+            }
+        }
+        cJSON_AddItemToArray(arr, game_to_json(&srv->paths, &games[i], ready, sdir));
     }
+    if (have_live) scanner_result_free(&live);
     free(games);
 
     send_json_obj(fd, 200, "OK", root, head_only);
@@ -1305,8 +1328,12 @@ static void handle_api_game_detail(web_server_t *srv, int fd, const char *app_id
         return;
     }
 
+    char sdir[PLAYDEN_PATH_MAX] = "";
+    bool live_ready = steam_schema_check_live_ready(srv->cfg, app_id, sdir, sizeof(sdir));
+    bool schema_ready = live_ready || (strcmp(g.status, "archived") == 0 && g.total_count > 0);
+
     cJSON *root = cJSON_CreateObject();
-    cJSON_AddItemToObject(root, "game", game_to_json(&srv->paths, &g));
+    cJSON_AddItemToObject(root, "game", game_to_json(&srv->paths, &g, schema_ready, sdir));
     cJSON *arr = cJSON_AddArrayToObject(root, "trophies");
 
     for (size_t i = 0; i < count; i++) {
@@ -1355,6 +1382,18 @@ static void handle_api_game_detail(web_server_t *srv, int fd, const char *app_id
     cJSON_Delete(root);
 }
 
+static void mask_steam_key(const char *key, char *out, size_t out_size) {
+    if (!out || out_size == 0) return;
+    out[0] = '\0';
+    if (!key || key[0] == '\0') return;
+    size_t len = strlen(key);
+    if (len <= 8) {
+        snprintf(out, out_size, "****");
+    } else {
+        snprintf(out, out_size, "%.4s...%s", key, key + len - 4);
+    }
+}
+
 static void handle_api_config_get(web_server_t *srv, int fd, bool head_only) {
     cJSON *o = cJSON_CreateObject();
     cJSON_AddStringToObject(o, "capture_mode", capture_mode_to_str(srv->cfg->capture_mode));
@@ -1362,6 +1401,10 @@ static void handle_api_config_get(web_server_t *srv, int fd, bool head_only) {
     cJSON_AddBoolToObject(o, "capture_enabled", srv->cfg->capture_enabled);
     cJSON_AddBoolToObject(o, "auto_install_tile", srv->cfg->auto_install_tile);
     cJSON_AddNumberToObject(o, "watcher_interval_ms", srv->cfg->watcher_interval_ms);
+    cJSON_AddBoolToObject(o, "has_steam_api_key", srv->cfg->steam_api_key[0] != '\0');
+    char masked[32] = "";
+    mask_steam_key(srv->cfg->steam_api_key, masked, sizeof(masked));
+    cJSON_AddStringToObject(o, "steam_api_key_masked", masked);
     cJSON *arr = cJSON_AddArrayToObject(o, "scan_paths");
     for (size_t i = 0; i < srv->cfg->scan_path_count; i++) {
         cJSON_AddItemToArray(arr, cJSON_CreateString(srv->cfg->scan_paths[i]));
@@ -1398,6 +1441,18 @@ static void handle_api_config_post(web_server_t *srv, int fd, const char *body, 
     const cJSON *en = cJSON_GetObjectItemCaseSensitive(root, "capture_enabled");
     if (cJSON_IsBool(en)) {
         srv->cfg->capture_enabled = cJSON_IsTrue(en);
+    }
+
+    const cJSON *skey = cJSON_GetObjectItemCaseSensitive(root, "steam_api_key");
+    if (cJSON_IsString(skey) && skey->valuestring) {
+        char cleaned[128];
+        snprintf(cleaned, sizeof(cleaned), "%s", skey->valuestring);
+        /* Trim whitespace */
+        char *s = cleaned;
+        while (*s && isspace((unsigned char)*s)) s++;
+        size_t slen = strlen(s);
+        while (slen > 0 && isspace((unsigned char)s[slen - 1])) s[--slen] = '\0';
+        snprintf(srv->cfg->steam_api_key, sizeof(srv->cfg->steam_api_key), "%s", s);
     }
 
     const cJSON *paths = cJSON_GetObjectItemCaseSensitive(root, "scan_paths");
@@ -1701,6 +1756,172 @@ static void handle_api_restore_stream(web_server_t *srv, int fd,
     cJSON_Delete(res);
 }
 
+/* Parse /api/games/<app_id>/<action> into app_id & action */
+static bool parse_game_action_route(const char *target, const char *expected_action,
+                                    char *out_appid, size_t out_size) {
+    if (!target || strncmp(target, "/api/games/", 11) != 0) return false;
+    const char *p = target + 11;
+    const char *slash = strchr(p, '/');
+    if (!slash || strcmp(slash + 1, expected_action) != 0) return false;
+    size_t alen = (size_t)(slash - p);
+    if (alen == 0 || alen >= out_size) return false;
+    memcpy(out_appid, p, alen);
+    out_appid[alen] = '\0';
+    return is_safe_token(out_appid) && strchr(out_appid, '.') == NULL;
+}
+
+static void send_schema_result_json(web_server_t *srv, int fd, const steam_schema_result_t *sr) {
+    if (!sr->ok) {
+        send_json_error(fd, 400, "Bad Request",
+                        sr->error_msg[0] ? sr->error_msg : "تعذّر تفعيل وجلب التروفيز");
+        return;
+    }
+
+    if (srv->watcher) {
+        (void)watcher_rescan(srv->watcher);
+        (void)watcher_poll_once(srv->watcher);
+    }
+    web_server_broadcast_json(srv, "{\"type\":\"refresh\"}");
+
+    cJSON *res = cJSON_CreateObject();
+    cJSON_AddBoolToObject(res, "ok", true);
+    cJSON_AddStringToObject(res, "app_id", sr->app_id);
+    cJSON_AddStringToObject(res, "title", sr->title);
+    cJSON_AddNumberToObject(res, "trophies_count", sr->trophies_count);
+    cJSON_AddNumberToObject(res, "icons_saved", sr->icons_saved);
+    cJSON_AddBoolToObject(res, "written_to_game", sr->written_to_game);
+    cJSON_AddBoolToObject(res, "schema_ready", sr->schema_ready);
+    cJSON_AddStringToObject(res, "steam_settings_dir", sr->target_settings_dir);
+    send_json_obj(fd, 200, "OK", res, false);
+    cJSON_Delete(res);
+}
+
+/* Method A: POST /api/games/<app_id>/fetch-schema */
+static void handle_api_game_fetch_schema(web_server_t *srv, int fd, const char *app_id,
+                                         const char *body, size_t body_len) {
+    char api_key_override[128] = "";
+    bool save_key = false;
+    if (body && body_len > 0) {
+        cJSON *root = cJSON_ParseWithLength(body, body_len);
+        if (root && cJSON_IsObject(root)) {
+            const cJSON *k = cJSON_GetObjectItemCaseSensitive(root, "api_key");
+            if (cJSON_IsString(k) && k->valuestring) {
+                char tmp[128];
+                snprintf(tmp, sizeof(tmp), "%s", k->valuestring);
+                char *s = tmp;
+                while (*s && isspace((unsigned char)*s)) s++;
+                size_t slen = strlen(s);
+                while (slen > 0 && isspace((unsigned char)s[slen - 1])) s[--slen] = '\0';
+                snprintf(api_key_override, sizeof(api_key_override), "%s", s);
+            }
+            const cJSON *sk = cJSON_GetObjectItemCaseSensitive(root, "save_key");
+            if (cJSON_IsBool(sk) && cJSON_IsTrue(sk)) {
+                save_key = true;
+            }
+        }
+        if (root) cJSON_Delete(root);
+    }
+
+    if (save_key && api_key_override[0] != '\0') {
+        snprintf(srv->cfg->steam_api_key, sizeof(srv->cfg->steam_api_key), "%s", api_key_override);
+        (void)config_save(srv->paths.config_path, srv->cfg);
+    }
+
+    /* Allow extra time while fetching schema + downloading trophy icons */
+    struct timeval tv;
+    tv.tv_sec = 90;
+    tv.tv_usec = 0;
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    pthread_mutex_lock(&srv->backup_lock);
+    steam_schema_result_t sr;
+    (void)steam_schema_fetch_from_steam(srv->db, &srv->paths, srv->cfg, app_id,
+                                        api_key_override[0] ? api_key_override : NULL, &sr);
+    pthread_mutex_unlock(&srv->backup_lock);
+
+    send_schema_result_json(srv, fd, &sr);
+}
+
+/* Method B: Zero-OOM streaming POST /api/games/<app_id>/import-schema (.json or .zip) */
+static void handle_api_game_import_schema_stream(web_server_t *srv, int fd, const char *app_id,
+                                                 const uint8_t *initial_body, size_t initial_len,
+                                                 int64_t content_length) {
+    if (content_length <= 0 || content_length > (int64_t)(64ULL * 1024ULL * 1024ULL)) {
+        send_json_error(fd, 400, "Bad Request", "حجم الملف المرفوع غير صالح (الحد الأقصى 64 ميجابايت)");
+        return;
+    }
+
+    struct timeval tv;
+    tv.tv_sec = 60;
+    tv.tv_usec = 0;
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    pthread_mutex_lock(&srv->backup_lock);
+
+    char tmp_path[PLAYDEN_PATH_MAX];
+    snprintf(tmp_path, sizeof(tmp_path), "%s/tmp_schema_import.bin", srv->paths.data_dir);
+    (void)remove(tmp_path);
+
+    FILE *fp = fopen(tmp_path, "wb");
+    if (!fp) {
+        pthread_mutex_unlock(&srv->backup_lock);
+        send_json_error(fd, 500, "Internal Server Error", "تعذّر إنشاء ملف الاستيراد المؤقت");
+        return;
+    }
+
+    int64_t received = 0;
+    bool io_ok = true;
+    if (initial_len > 0) {
+        size_t take = ((int64_t)initial_len > content_length)
+                          ? (size_t)content_length
+                          : initial_len;
+        if (fwrite(initial_body, 1, take, fp) != take) io_ok = false;
+        received += (int64_t)take;
+    }
+
+    uint8_t *buf = malloc(WEB_STREAM_CHUNK_BYTES);
+    if (!buf) io_ok = false;
+
+    while (io_ok && received < content_length) {
+        size_t want = ((content_length - received) > (int64_t)WEB_STREAM_CHUNK_BYTES)
+                          ? WEB_STREAM_CHUNK_BYTES
+                          : (size_t)(content_length - received);
+        ssize_t n = recv(fd, buf, want, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            io_ok = false;
+            break;
+        }
+        if (n == 0) {
+            io_ok = false;
+            break;
+        }
+        if (fwrite(buf, 1, (size_t)n, fp) != (size_t)n) {
+            io_ok = false;
+            break;
+        }
+        received += (int64_t)n;
+    }
+
+    free(buf);
+    if (fflush(fp) != 0) io_ok = false;
+    if (fclose(fp) != 0) io_ok = false;
+
+    if (!io_ok || received != content_length) {
+        (void)remove(tmp_path);
+        pthread_mutex_unlock(&srv->backup_lock);
+        send_json_error(fd, 400, "Bad Request", "انقطع رفع ملف التروفيز");
+        return;
+    }
+
+    steam_schema_result_t sr;
+    (void)steam_schema_import_file(srv->db, &srv->paths, srv->cfg, app_id, tmp_path, &sr);
+    (void)remove(tmp_path);
+    pthread_mutex_unlock(&srv->backup_lock);
+
+    send_schema_result_json(srv, fd, &sr);
+}
+
 /* =========================================================================
  * Per-Connection HTTP Request Dispatcher (Detached Thread)
  * ========================================================================= */
@@ -1780,9 +2001,16 @@ static void handle_client_connection(web_server_t *srv, int fd) {
         content_length = (int64_t)strtoll(cl_hdr, NULL, 10);
     }
 
-    /* Streaming Zero-OOM Restore endpoint handled directly before any body malloc */
+    /* Streaming Zero-OOM endpoints handled directly before any body malloc */
     if (is_post && strcmp(target, "/api/restore") == 0) {
         handle_api_restore_stream(srv, fd, initial_body, initial_body_len, content_length);
+        return;
+    }
+    char action_appid[64] = "";
+    if (is_post && parse_game_action_route(target, "import-schema",
+                                           action_appid, sizeof(action_appid))) {
+        handle_api_game_import_schema_stream(srv, fd, action_appid,
+                                             initial_body, initial_body_len, content_length);
         return;
     }
 
@@ -1824,6 +2052,9 @@ static void handle_client_connection(web_server_t *srv, int fd) {
         handle_api_profile(srv, fd, is_head);
     } else if ((is_get || is_head) && strcmp(target, "/api/games") == 0) {
         handle_api_games_list(srv, fd, is_head);
+    } else if (is_post && parse_game_action_route(target, "fetch-schema",
+                                                  action_appid, sizeof(action_appid))) {
+        handle_api_game_fetch_schema(srv, fd, action_appid, (const char *)body, body_len);
     } else if ((is_get || is_head) && strncmp(target, "/api/games/", 11) == 0) {
         handle_api_game_detail(srv, fd, target + 11, is_head);
     } else if ((is_get || is_head) && strncmp(target, "/api/media/", 11) == 0) {

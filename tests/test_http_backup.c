@@ -1,9 +1,13 @@
 #include "test_framework.h"
 
+#include "archiver.h"
 #include "capture_avcap.h"
 #include "config.h"
 #include "db.h"
 #include "logger.h"
+#include "scanner.h"
+#include "steam_schema.h"
+#include "watcher.h"
 #include "web_server.h"
 
 #include "cJSON.h"
@@ -492,8 +496,320 @@ static void test_backup_restore_roundtrip_and_zip_slip_block(void) {
     (void)rm_rf(root);
 }
 
+/* =========================================================================
+ * Mock Steam Web API transport for offline deterministic CI testing
+ * ========================================================================= */
+static int mock_steam_http_get(const char *url,
+                               uint8_t **out_body,
+                               size_t *out_len,
+                               int *out_http_status,
+                               void *user_data) {
+    (void)user_data;
+    const char *resp = NULL;
+    size_t rlen = 0;
+    static const uint8_t k_fake_jpg[40] = {
+        0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F',
+        0, 1, 1, 0, 0, 1, 0, 1, 0, 0, 'P', 'T', 'V', 'I', 'C', 'O', 'N',
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 0, 0xFF, 0xD9
+    };
+
+    if (strstr(url, "GetSchemaForGame") && strstr(url, "l=arabic")) {
+        /* Arabic response with one missing description to verify English fallback merge */
+        resp =
+            "{"
+            "  \"game\": {"
+            "    \"gameName\": \"Sons Of The Forest\","
+            "    \"availableGameStats\": {"
+            "      \"achievements\": ["
+            "        {\"name\":\"ACH_GOLD\",\"displayName\":\"ناجي الجزيرة\",\"description\":\"أكمل القصة\",\"hidden\":0,"
+            "         \"icon\":\"https://cdn.example/gold.jpg\",\"icongray\":\"https://cdn.example/gold_gray.jpg\"},"
+            "        {\"name\":\"ACH_SILVER\",\"displayName\":\"باني الحصن\",\"description\":\"\",\"hidden\":0,"
+            "         \"icon\":\"https://cdn.example/silver.jpg\",\"icongray\":\"https://cdn.example/silver_gray.jpg\"},"
+            "        {\"name\":\"ACH_BRONZE\",\"displayName\":\"\",\"description\":\"\",\"hidden\":1,"
+            "         \"icon\":\"https://cdn.example/bronze.jpg\",\"icongray\":\"https://cdn.example/bronze_gray.jpg\"}"
+            "      ]"
+            "    }"
+            "  }"
+            "}";
+        rlen = strlen(resp);
+    } else if (strstr(url, "GetSchemaForGame") && strstr(url, "l=english")) {
+        resp =
+            "{"
+            "  \"game\": {"
+            "    \"gameName\": \"Sons Of The Forest\","
+            "    \"availableGameStats\": {"
+            "      \"achievements\": ["
+            "        {\"name\":\"ACH_GOLD\",\"displayName\":\"Island Survivor\",\"description\":\"Finish the story\",\"hidden\":0,"
+            "         \"icon\":\"https://cdn.example/gold.jpg\",\"icongray\":\"https://cdn.example/gold_gray.jpg\"},"
+            "        {\"name\":\"ACH_SILVER\",\"displayName\":\"Fort Builder\",\"description\":\"Build 100 walls\",\"hidden\":0,"
+            "         \"icon\":\"https://cdn.example/silver.jpg\",\"icongray\":\"https://cdn.example/silver_gray.jpg\"},"
+            "        {\"name\":\"ACH_BRONZE\",\"displayName\":\"First Campfire\",\"description\":\"Light a fire\",\"hidden\":1,"
+            "         \"icon\":\"https://cdn.example/bronze.jpg\",\"icongray\":\"https://cdn.example/bronze_gray.jpg\"}"
+            "      ]"
+            "    }"
+            "  }"
+            "}";
+        rlen = strlen(resp);
+    } else if (strstr(url, "GetGlobalAchievementPercentagesForApp")) {
+        resp =
+            "{"
+            "  \"achievementpercentages\": {"
+            "    \"achievements\": ["
+            "      {\"name\":\"ACH_GOLD\",\"percent\":\"8.4\"},"
+            "      {\"name\":\"ACH_SILVER\",\"percent\":28.5},"
+            "      {\"name\":\"ACH_BRONZE\",\"percent\":74.2}"
+            "    ]"
+            "  }"
+            "}";
+        rlen = strlen(resp);
+    } else if (strstr(url, "https://cdn.example/")) {
+        uint8_t *b = malloc(sizeof(k_fake_jpg));
+        if (!b) return -1;
+        memcpy(b, k_fake_jpg, sizeof(k_fake_jpg));
+        *out_body = b;
+        *out_len = sizeof(k_fake_jpg);
+        *out_http_status = 200;
+        return 0;
+    } else {
+        *out_http_status = 404;
+        return 0;
+    }
+
+    uint8_t *b = malloc(rlen + 1u);
+    if (!b) return -1;
+    memcpy(b, resp, rlen + 1u);
+    *out_body = b;
+    *out_len = rlen;
+    *out_http_status = 200;
+    return 0;
+}
+
+/* =========================================================================
+ * Test 3: Method A (Steam Fetch) + Method B (JSON & ZIP Import) +
+ *         Playden Ownership/0644/.ptv-backup Safety + 0/0 -> Real Count
+ * ========================================================================= */
+static void test_schema_import_json_zip_steam_fetch_and_playden_safety(void) {
+    char root[PLAYDEN_PATH_MAX];
+    make_sandbox(root, sizeof(root));
+
+    char data_dir[PLAYDEN_PATH_MAX];
+    char games_root[PLAYDEN_PATH_MAX];
+    char p[PLAYDEN_PATH_MAX];
+    snprintf(data_dir, sizeof(data_dir), "%s/vault", root);
+    snprintf(games_root, sizeof(games_root), "%s/playden-games", root);
+
+    /* Two Playden games starting with NO achievements.json (0/0 trophies) */
+    snprintf(p, sizeof(p), "%s/1326470/steam_settings", games_root);
+    TEST_ASSERT_EQ_INT(0, playden_mkdir_p(p, 0755));
+    snprintf(p, sizeof(p), "%s/1326470/steam_api64.dll", games_root);
+    TEST_ASSERT_EQ_INT(0, write_bytes(p, (const uint8_t *)"dll", 3));
+    snprintf(p, sizeof(p), "%s/1326470/steam_settings/steam_appid.txt", games_root);
+    TEST_ASSERT_EQ_INT(0, write_bytes(p, (const uint8_t *)"1326470\n", 8));
+    /* Put a pre-existing broken placeholder achievements.json to verify .ptv-backup/ */
+    snprintf(p, sizeof(p), "%s/1326470/steam_settings/achievements.json", games_root);
+    TEST_ASSERT_EQ_INT(0, write_bytes(p, (const uint8_t *)"[]", 2));
+
+    snprintf(p, sizeof(p), "%s/620/steam_settings", games_root);
+    TEST_ASSERT_EQ_INT(0, playden_mkdir_p(p, 0755));
+    snprintf(p, sizeof(p), "%s/620/steam_api.dll", games_root);
+    TEST_ASSERT_EQ_INT(0, write_bytes(p, (const uint8_t *)"dll", 3));
+    snprintf(p, sizeof(p), "%s/620/steam_settings/steam_appid.txt", games_root);
+    TEST_ASSERT_EQ_INT(0, write_bytes(p, (const uint8_t *)"620\n", 4));
+
+    playden_paths_t paths;
+    TEST_ASSERT_EQ_INT(0, playden_paths_init(&paths, data_dir));
+    TEST_ASSERT_EQ_INT(0, logger_init(paths.log_path, PLAYDEN_LOG_MAX_BYTES));
+
+    playden_config_t cfg;
+    config_set_defaults(&cfg);
+    cfg.scan_path_count = 1;
+    snprintf(cfg.scan_paths[0], sizeof(cfg.scan_paths[0]), "%s", games_root);
+
+    db_t db;
+    TEST_ASSERT_EQ_INT(0, db_open(&db, paths.db_path));
+
+    watcher_t watcher;
+    TEST_ASSERT_EQ_INT(0, watcher_init(&watcher, &db, &paths, &cfg, NULL, NULL));
+    TEST_ASSERT_EQ_INT(0, watcher_rescan(&watcher));
+
+    web_server_opts_t opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.db = &db;
+    opts.paths = &paths;
+    opts.cfg = &cfg;
+    opts.watcher = &watcher;
+    opts.port = 0;
+
+    web_server_t *srv = web_server_create(&opts);
+    TEST_ASSERT(srv != NULL);
+    TEST_ASSERT_EQ_INT(0, web_server_start(srv));
+    uint16_t port = web_server_port(srv);
+
+    /* Confirm both games start at 0/0 with schema_ready=false */
+    http_resp_t r;
+    TEST_ASSERT_EQ_INT(0, http_request(port, "GET", "/api/games/1326470", NULL, NULL, 0, &r));
+    TEST_ASSERT_EQ_INT(200, r.status_code);
+    cJSON *j = cJSON_ParseWithLength((const char *)r.body, r.body_len);
+    TEST_ASSERT(j != NULL);
+    cJSON *jg = cJSON_GetObjectItemCaseSensitive(j, "game");
+    TEST_ASSERT_EQ_INT(0, cJSON_GetObjectItemCaseSensitive(jg, "total_count")->valueint);
+    TEST_ASSERT(!cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(jg, "schema_ready")));
+    cJSON_Delete(j);
+    http_resp_free(&r);
+
+    /* 1. Method B (JSON import): POST /api/games/1326470/import-schema */
+    const char *manual_json =
+        "["
+        "  {\"name\":\"A1\",\"displayName\":{\"arabic\":\"البداية\",\"english\":\"Start\"},\"description\":\"ابدأ اللعب\",\"hidden\":0,\"unlock_percentage\":55.0},"
+        "  {\"name\":\"A2\",\"displayName\":\"Master\",\"description\":\"Win\",\"hidden\":1,\"unlock_percentage\":5.0}"
+        "]";
+    TEST_ASSERT_EQ_INT(0, http_request(port, "POST", "/api/games/1326470/import-schema",
+                                       "Content-Type: application/json\r\n",
+                                       (const uint8_t *)manual_json, strlen(manual_json), &r));
+    TEST_ASSERT_EQ_INT(200, r.status_code);
+    j = cJSON_ParseWithLength((const char *)r.body, r.body_len);
+    TEST_ASSERT(j != NULL);
+    TEST_ASSERT_EQ_INT(2, cJSON_GetObjectItemCaseSensitive(j, "trophies_count")->valueint);
+    TEST_ASSERT(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(j, "written_to_game")));
+    TEST_ASSERT(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(j, "schema_ready")));
+    cJSON_Delete(j);
+    http_resp_free(&r);
+
+    /* Verify Playden permission safety (0644, NOT 0777) AND .ptv-backup/achievements.json exists! */
+    struct stat st;
+    snprintf(p, sizeof(p), "%s/1326470/steam_settings/achievements.json", games_root);
+    TEST_ASSERT_EQ_INT(0, lstat(p, &st));
+    TEST_ASSERT_EQ_INT(0644, (int)(st.st_mode & 0777));
+    snprintf(p, sizeof(p), "%s/1326470/steam_settings/.ptv-backup/achievements.json", games_root);
+    TEST_ASSERT_EQ_INT(0, lstat(p, &st));
+    TEST_ASSERT_EQ_INT(2, (int)st.st_size); /* Original "[]" backed up safely */
+
+    /* 2. Method B (ZIP import with images/): POST /api/games/620/import-schema */
+    char pack_zip[PLAYDEN_PATH_MAX];
+    snprintf(pack_zip, sizeof(pack_zip), "%s/portal2_pack.zip", root);
+    const char *p2_json =
+        "["
+        "  {\"name\":\"P2_WAKE\",\"displayName\":\"Wake Up Call\",\"description\":\"Survive manual override\","
+        "   \"hidden\":0,\"icon\":\"images/wake.jpg\",\"icongray\":\"images/wake_gray.jpg\",\"unlock_percentage\":80.0},"
+        "  {\"name\":\"P2_CAKE\",\"displayName\":\"Portal Master\",\"description\":\"Finish co-op\","
+        "   \"hidden\":0,\"icon\":\"images/wake.jpg\",\"icongray\":\"images/wake_gray.jpg\",\"unlock_percentage\":11.2}"
+        "]";
+    mz_zip_archive zw;
+    memset(&zw, 0, sizeof(zw));
+    TEST_ASSERT(mz_zip_writer_init_file(&zw, pack_zip, 0));
+    TEST_ASSERT(mz_zip_writer_add_mem(&zw, "steam_settings/achievements.json",
+                                      p2_json, strlen(p2_json), MZ_NO_COMPRESSION));
+    TEST_ASSERT(mz_zip_writer_add_mem(&zw, "steam_settings/images/wake.jpg",
+                                      "JPGDATA1234567890", 17, MZ_NO_COMPRESSION));
+    TEST_ASSERT(mz_zip_writer_add_mem(&zw, "steam_settings/images/wake_gray.jpg",
+                                      "GRAYDATA123456789", 17, MZ_NO_COMPRESSION));
+    TEST_ASSERT(mz_zip_writer_finalize_archive(&zw));
+    mz_zip_writer_end(&zw);
+
+    FILE *zf = fopen(pack_zip, "rb");
+    TEST_ASSERT(zf != NULL);
+    fseek(zf, 0, SEEK_END);
+    long zlen = ftell(zf);
+    fseek(zf, 0, SEEK_SET);
+    uint8_t *zbytes = malloc((size_t)zlen);
+    TEST_ASSERT_EQ_INT((int)zlen, (int)fread(zbytes, 1, (size_t)zlen, zf));
+    fclose(zf);
+
+    TEST_ASSERT_EQ_INT(0, http_request(port, "POST", "/api/games/620/import-schema",
+                                       "Content-Type: application/zip\r\n",
+                                       zbytes, (size_t)zlen, &r));
+    free(zbytes);
+    TEST_ASSERT_EQ_INT(200, r.status_code);
+    j = cJSON_ParseWithLength((const char *)r.body, r.body_len);
+    TEST_ASSERT(j != NULL);
+    TEST_ASSERT_EQ_INT(2, cJSON_GetObjectItemCaseSensitive(j, "trophies_count")->valueint);
+    TEST_ASSERT_EQ_INT(2, cJSON_GetObjectItemCaseSensitive(j, "icons_saved")->valueint);
+    TEST_ASSERT(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(j, "schema_ready")));
+    cJSON_Delete(j);
+    http_resp_free(&r);
+
+    /* Confirm 620 counter updated from 0/0 to 0/2 and icons exist in BOTH vault and game dir (0644) */
+    db_game_t g620;
+    TEST_ASSERT_EQ_INT(0, db_get_game(&db, "620", &g620));
+    TEST_ASSERT_EQ_INT(2, g620.total_count);
+    snprintf(p, sizeof(p), "%s/620/icons/wake.jpg", paths.games_dir);
+    TEST_ASSERT_EQ_INT(0, lstat(p, &st));
+    snprintf(p, sizeof(p), "%s/620/steam_settings/images/wake.jpg", games_root);
+    TEST_ASSERT_EQ_INT(0, lstat(p, &st));
+    TEST_ASSERT_EQ_INT(0644, (int)(st.st_mode & 0777));
+
+    /* Verify Zip Slip rejection on import-schema too */
+    char bad_zip[PLAYDEN_PATH_MAX];
+    snprintf(bad_zip, sizeof(bad_zip), "%s/bad_schema.zip", root);
+    memset(&zw, 0, sizeof(zw));
+    TEST_ASSERT(mz_zip_writer_init_file(&zw, bad_zip, 0));
+    TEST_ASSERT(mz_zip_writer_add_mem(&zw, "../escape.json", p2_json, strlen(p2_json), MZ_NO_COMPRESSION));
+    TEST_ASSERT(mz_zip_writer_finalize_archive(&zw));
+    mz_zip_writer_end(&zw);
+    zf = fopen(bad_zip, "rb");
+    fseek(zf, 0, SEEK_END);
+    zlen = ftell(zf);
+    fseek(zf, 0, SEEK_SET);
+    zbytes = malloc((size_t)zlen);
+    TEST_ASSERT_EQ_INT((int)zlen, (int)fread(zbytes, 1, (size_t)zlen, zf));
+    fclose(zf);
+    TEST_ASSERT_EQ_INT(0, http_request(port, "POST", "/api/games/620/import-schema",
+                                       "Content-Type: application/zip\r\n",
+                                       zbytes, (size_t)zlen, &r));
+    free(zbytes);
+    TEST_ASSERT_EQ_INT(400, r.status_code);
+    http_resp_free(&r);
+
+    /* 3. Method A (Steam Web API fetch with mock hook): POST /api/games/1326470/fetch-schema */
+    steam_schema_set_http_hook(mock_steam_http_get, NULL);
+    const char *fetch_body = "{\"api_key\":\"TESTKEY123456789\",\"save_key\":true}";
+    TEST_ASSERT_EQ_INT(0, http_request(port, "POST", "/api/games/1326470/fetch-schema",
+                                       "Content-Type: application/json\r\n",
+                                       (const uint8_t *)fetch_body, strlen(fetch_body), &r));
+    steam_schema_set_http_hook(NULL, NULL);
+    TEST_ASSERT_EQ_INT(200, r.status_code);
+    j = cJSON_ParseWithLength((const char *)r.body, r.body_len);
+    TEST_ASSERT(j != NULL);
+    TEST_ASSERT_EQ_INT(3, cJSON_GetObjectItemCaseSensitive(j, "trophies_count")->valueint);
+    TEST_ASSERT_EQ_INT(6, cJSON_GetObjectItemCaseSensitive(j, "icons_saved")->valueint);
+    TEST_ASSERT_EQ_STR("Sons Of The Forest", cJSON_GetObjectItemCaseSensitive(j, "title")->valuestring);
+    cJSON_Delete(j);
+    http_resp_free(&r);
+
+    /* Verify Arabic + English fallback merge, Gold/Silver/Bronze grades, and persisted key */
+    db_trophy_t tg, ts, tb;
+    TEST_ASSERT_EQ_INT(0, db_get_trophy(&db, "1326470", "ACH_GOLD", &tg));
+    TEST_ASSERT_EQ_STR("ناجي الجزيرة", tg.name);
+    TEST_ASSERT_EQ_INT(TROPHY_GRADE_GOLD, tg.grade);
+    TEST_ASSERT_EQ_STR("gold.jpg", tg.icon_unlocked);
+
+    TEST_ASSERT_EQ_INT(0, db_get_trophy(&db, "1326470", "ACH_SILVER", &ts));
+    TEST_ASSERT_EQ_STR("باني الحصن", ts.name);
+    TEST_ASSERT_EQ_STR("Build 100 walls", ts.description); /* Filled from English fallback! */
+    TEST_ASSERT_EQ_INT(TROPHY_GRADE_SILVER, ts.grade);
+
+    TEST_ASSERT_EQ_INT(0, db_get_trophy(&db, "1326470", "ACH_BRONZE", &tb));
+    TEST_ASSERT_EQ_STR("First Campfire", tb.name); /* Filled from English fallback! */
+    TEST_ASSERT_EQ_INT(TROPHY_GRADE_BRONZE, tb.grade);
+    TEST_ASSERT_EQ_INT(1, tb.hidden);
+
+    TEST_ASSERT_EQ_INT(0, http_request(port, "GET", "/api/config", NULL, NULL, 0, &r));
+    TEST_ASSERT_EQ_INT(200, r.status_code);
+    j = cJSON_ParseWithLength((const char *)r.body, r.body_len);
+    TEST_ASSERT(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(j, "has_steam_api_key")));
+    cJSON_Delete(j);
+    http_resp_free(&r);
+
+    web_server_destroy(srv);
+    watcher_destroy(&watcher);
+    db_close(&db);
+    logger_shutdown();
+    (void)rm_rf(root);
+}
+
 int main(void) {
     RUN_TEST(test_http_range_and_path_security);
     RUN_TEST(test_backup_restore_roundtrip_and_zip_slip_block);
+    RUN_TEST(test_schema_import_json_zip_steam_fetch_and_playden_safety);
     TEST_SUMMARY();
 }

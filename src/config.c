@@ -109,11 +109,17 @@ void config_set_defaults(playden_config_t *cfg) {
     cfg->capture_enabled = false;
     cfg->auto_install_tile = false;
     cfg->watcher_interval_ms = PLAYDEN_WATCHER_INTERVAL_MS;
+    cfg->steam_api_key[0] = '\0';
 
     snprintf(cfg->scan_paths[0], PLAYDEN_PATH_MAX, "%s", PLAYDEN_ROOT_BOTTLES);
     snprintf(cfg->scan_paths[1], PLAYDEN_PATH_MAX, "%s", PLAYDEN_ROOT_DOWNLOADS);
     snprintf(cfg->scan_paths[2], PLAYDEN_PATH_MAX, "%s", PLAYDEN_ROOT_IMPORTS);
     cfg->scan_path_count = 3;
+
+    snprintf(cfg->playden_runtime_dir, PLAYDEN_PATH_MAX, "%s", PLAYDEN_RUNTIME_STATE_DIR);
+    snprintf(cfg->playden_user_dir, PLAYDEN_PATH_MAX, "%s", PLAYDEN_USER_DIR);
+    snprintf(cfg->playden_art_dir, PLAYDEN_PATH_MAX, "%s", PLAYDEN_ART_DIR);
+    snprintf(cfg->homebrew_dir, PLAYDEN_PATH_MAX, "%s", PLAYDEN_HOMEBREW_DIR);
 }
 
 static char *read_file_text(const char *path) {
@@ -194,6 +200,11 @@ int config_load(const char *config_path, playden_config_t *cfg) {
         cfg->watcher_interval_ms = interval->valueint;
     }
 
+    const cJSON *skey = cJSON_GetObjectItemCaseSensitive(root, "steam_api_key");
+    if (cJSON_IsString(skey) && skey->valuestring) {
+        snprintf(cfg->steam_api_key, sizeof(cfg->steam_api_key), "%s", skey->valuestring);
+    }
+
     const cJSON *paths = cJSON_GetObjectItemCaseSensitive(root, "scan_paths");
     if (cJSON_IsArray(paths) && cJSON_GetArraySize(paths) > 0) {
         cfg->scan_path_count = 0;
@@ -206,6 +217,23 @@ int config_load(const char *config_path, playden_config_t *cfg) {
                 cfg->scan_path_count++;
             }
         }
+    }
+
+    const cJSON *rt_dir = cJSON_GetObjectItemCaseSensitive(root, "playden_runtime_dir");
+    if (cJSON_IsString(rt_dir) && rt_dir->valuestring && rt_dir->valuestring[0] == '/') {
+        snprintf(cfg->playden_runtime_dir, sizeof(cfg->playden_runtime_dir), "%s", rt_dir->valuestring);
+    }
+    const cJSON *u_dir = cJSON_GetObjectItemCaseSensitive(root, "playden_user_dir");
+    if (cJSON_IsString(u_dir) && u_dir->valuestring && u_dir->valuestring[0] == '/') {
+        snprintf(cfg->playden_user_dir, sizeof(cfg->playden_user_dir), "%s", u_dir->valuestring);
+    }
+    const cJSON *a_dir = cJSON_GetObjectItemCaseSensitive(root, "playden_art_dir");
+    if (cJSON_IsString(a_dir) && a_dir->valuestring && a_dir->valuestring[0] == '/') {
+        snprintf(cfg->playden_art_dir, sizeof(cfg->playden_art_dir), "%s", a_dir->valuestring);
+    }
+    const cJSON *hb_dir = cJSON_GetObjectItemCaseSensitive(root, "homebrew_dir");
+    if (cJSON_IsString(hb_dir) && hb_dir->valuestring && hb_dir->valuestring[0] == '/') {
+        snprintf(cfg->homebrew_dir, sizeof(cfg->homebrew_dir), "%s", hb_dir->valuestring);
     }
 
     cJSON_Delete(root);
@@ -224,12 +252,30 @@ int config_save(const char *config_path, const playden_config_t *cfg) {
     cJSON_AddBoolToObject(root, "capture_enabled", cfg->capture_enabled);
     cJSON_AddBoolToObject(root, "auto_install_tile", cfg->auto_install_tile);
     cJSON_AddNumberToObject(root, "watcher_interval_ms", cfg->watcher_interval_ms);
+    cJSON_AddStringToObject(root, "steam_api_key", cfg->steam_api_key);
 
     cJSON *paths = cJSON_AddArrayToObject(root, "scan_paths");
     for (size_t i = 0; i < cfg->scan_path_count && i < PLAYDEN_MAX_SCAN_PATHS; i++) {
         if (cfg->scan_paths[i][0] != '\0') {
             cJSON_AddItemToArray(paths, cJSON_CreateString(cfg->scan_paths[i]));
         }
+    }
+
+    if (cfg->playden_runtime_dir[0] == '/' &&
+        strcmp(cfg->playden_runtime_dir, PLAYDEN_RUNTIME_STATE_DIR) != 0) {
+        cJSON_AddStringToObject(root, "playden_runtime_dir", cfg->playden_runtime_dir);
+    }
+    if (cfg->playden_user_dir[0] == '/' &&
+        strcmp(cfg->playden_user_dir, PLAYDEN_USER_DIR) != 0) {
+        cJSON_AddStringToObject(root, "playden_user_dir", cfg->playden_user_dir);
+    }
+    if (cfg->playden_art_dir[0] == '/' &&
+        strcmp(cfg->playden_art_dir, PLAYDEN_ART_DIR) != 0) {
+        cJSON_AddStringToObject(root, "playden_art_dir", cfg->playden_art_dir);
+    }
+    if (cfg->homebrew_dir[0] == '/' &&
+        strcmp(cfg->homebrew_dir, PLAYDEN_HOMEBREW_DIR) != 0) {
+        cJSON_AddStringToObject(root, "homebrew_dir", cfg->homebrew_dir);
     }
 
     char *printed = cJSON_Print(root);

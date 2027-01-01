@@ -13,7 +13,7 @@ extern "C" {
  * Version & Platform Detection
  * ========================================================================= */
 #ifndef PLAYDEN_TROPHIES_VERSION
-#define PLAYDEN_TROPHIES_VERSION "1.0.1"
+#define PLAYDEN_TROPHIES_VERSION "1.1.0"
 #endif
 
 #if defined(__PROSPERO__) && !defined(PLAYDEN_PLATFORM_HOST)
@@ -48,6 +48,12 @@ extern "C" {
 #define PLAYDEN_ROOT_BOTTLES     "/data/playden/games"
 #define PLAYDEN_ROOT_DOWNLOADS   "/data/playden-games"
 #define PLAYDEN_ROOT_IMPORTS     "/data/playden-import"
+
+/* Default Playden metadata, artwork, and PS5 homebrew shortcut directories */
+#define PLAYDEN_RUNTIME_STATE_DIR "/data/playden/runtime-state"
+#define PLAYDEN_USER_DIR          "/data/playden/user"
+#define PLAYDEN_ART_DIR           "/data/playden/art"
+#define PLAYDEN_HOMEBREW_DIR      "/data/homebrew"
 
 /* Watcher cadence */
 #define PLAYDEN_WATCHER_INTERVAL_MS 1500

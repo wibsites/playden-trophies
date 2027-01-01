@@ -26,6 +26,7 @@ APP_SRCS := \
 	src/notify.c \
 	src/media_tile.c \
 	src/capture_avcap.c \
+	src/steam_schema.c \
 	src/web_server.c \
 	src/main.c
 
@@ -125,10 +126,10 @@ $(HOST_OBJ_DIR)/src/%.o: src/%.c $(EMBEDDED_H)
 	@mkdir -p $(dir $@)
 	$(HOST_CC) $(HOST_CFLAGS_BASE) $(APP_WARN_FLAGS) -c $< -o $@
 
-# Gate 2 Unit Tests: DB, Scanner, Archiver, Watcher, Notify, Media Tile
+# Gate 2 Unit Tests: DB, Scanner, Archiver, Watcher, Notify, Media Tile, Schema
 TEST_G2_SRCS := src/config.c src/logger.c src/db.c src/scanner.c \
                 src/archiver.c src/watcher.c src/notify.c src/media_tile.c \
-                $(EMBEDDED_C)
+                src/steam_schema.c $(EMBEDDED_C)
 TEST_G2_OBJS := $(patsubst %.c,$(HOST_OBJ_DIR)/%.o,$(TEST_G2_SRCS))
 
 $(TEST_BIN_DIR)/test_db_scanner_watcher: tests/test_db_scanner_watcher.c $(TEST_G2_OBJS) $(HOST_TP_OBJS)
@@ -143,10 +144,10 @@ $(TEST_BIN_DIR)/test_minimp4: tests/test_minimp4.c $(TEST_G3_OBJS) $(HOST_TP_OBJ
 	@mkdir -p $(TEST_BIN_DIR)
 	$(HOST_CC) $(HOST_CFLAGS_BASE) $(APP_WARN_FLAGS) $< $(TEST_G3_OBJS) $(HOST_TP_OBJS) -o $@ $(HOST_LIBS)
 
-# Gate 4 Unit Tests: HTTP Range 206, REST API, Lite/Full ZIP Backup & Restore
+# Gate 4 Unit Tests: HTTP Range 206, REST API, Schema Fetch/Import, Backup & Restore
 TEST_G4_SRCS := src/config.c src/logger.c src/db.c src/scanner.c \
                 src/archiver.c src/watcher.c src/notify.c src/media_tile.c \
-                src/capture_avcap.c src/web_server.c $(EMBEDDED_C)
+                src/capture_avcap.c src/steam_schema.c src/web_server.c $(EMBEDDED_C)
 TEST_G4_OBJS := $(patsubst %.c,$(HOST_OBJ_DIR)/%.o,$(TEST_G4_SRCS))
 
 $(TEST_BIN_DIR)/test_http_backup: tests/test_http_backup.c $(TEST_G4_OBJS) $(HOST_TP_OBJS)

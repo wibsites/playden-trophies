@@ -955,6 +955,59 @@ input:focus {
   box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
 }
 
+/* Schema Status Badges & Activation Panel */
+.hero-status-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.schema-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 700;
+  padding: 4px 11px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.schema-badge.ready {
+  background: rgba(46, 204, 113, 0.16);
+  color: #6ee7a8;
+  border: 1px solid rgba(46, 204, 113, 0.42);
+}
+
+.schema-badge.missing {
+  background: rgba(245, 166, 35, 0.16);
+  color: #ffd080;
+  border: 1px solid rgba(245, 166, 35, 0.45);
+}
+
+.schema-method-box {
+  background: rgba(8, 15, 30, 0.58);
+  border: 1px solid var(--glass-border);
+  border-radius: 12px;
+  padding: 14px;
+  margin-top: 10px;
+}
+
+.schema-empty-card {
+  padding: 24px;
+  text-align: center;
+  margin-bottom: 20px;
+}
+
+.schema-empty-card p {
+  color: var(--text-muted);
+  margin: 8px auto 16px;
+  max-width: 560px;
+  font-size: 14px;
+}
+
 @media (max-width: 720px) {
   .top-bar-inner { padding: 12px 14px; }
   .main-container { padding: 16px 14px 48px; }

@@ -13,6 +13,7 @@ extern "C" {
 typedef struct {
     char app_id[64];
     char title[256];
+    char fake_title_id[32];
     char game_root[PLAYDEN_PATH_MAX];
     char dll_dir[PLAYDEN_PATH_MAX];
     char steam_settings_dir[PLAYDEN_PATH_MAX];
@@ -46,11 +47,19 @@ typedef struct {
 } scanner_health_t;
 
 /* Scan all configured Playden directories safely (lstat only, zero symlink
- * traversal, skips dosdevices/windows/ProgramData, max depth 6, ignores .orig). */
+ * traversal, skips dosdevices/windows/ProgramData, max depth 6, ignores .orig)
+ * and enrich titles & covers from Playden runtime-state, art/, and FAKE78* cards. */
 int scanner_scan_all(const playden_config_t *cfg, scanner_result_t *out);
 void scanner_result_free(scanner_result_t *res);
 
-/* Parse gbe_fork steam_settings/achievements.json schema array.
+/* Find a single live installed game by app_id. Returns true if found. */
+bool scanner_find_game_by_appid(const playden_config_t *cfg, const char *app_id,
+                                scanned_game_t *out_game);
+
+/* Returns true if title is empty, all digits, or "App <app_id>". */
+bool scanner_is_placeholder_title(const char *title, const char *app_id);
+
+/* Parse gbe_fork steam_settings/achievements.json schema array (or Steam wrapper).
  * Handles displayName & description as string or language object
  * (priority: "arabic" -> "english" -> first string value). */
 int scanner_parse_schema_json(const char *schema_path,

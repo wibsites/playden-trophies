@@ -133,7 +133,7 @@ jobs:
           echo "=== [CHECK 3] DT_NEEDED must contain ZERO optional/forbidden libraries ==="
           readelf -d playden-trophies.elf
           NEEDED_LINES=$(readelf -d playden-trophies.elf | grep "(NEEDED)" || true)
-          if echo "${NEEDED_LINES}" | grep -qiE "libSceAppInstUtil|libSceAvcap2|libSceResourceArbitrator|libSceIpmi|libSceUserService|libSceNetCtl|libc\+\+|libstdc\+\+"; then
+          if echo "${NEEDED_LINES}" | grep -qiE "libSceAppInstUtil|libSceAvcap2|libSceResourceArbitrator|libSceIpmi|libSceUserService|libSceNetCtl|libSceHttp|libSceSsl|libc\+\+|libstdc\+\+"; then
             echo "ERROR: Forbidden or optional SPRX found in DT_NEEDED!"
             exit 1
           fi

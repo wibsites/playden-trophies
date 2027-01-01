@@ -316,11 +316,26 @@ int db_validate_file(const char *db_path) {
     return (integrity_ok && has_games && has_trophies) ? 0 : -1;
 }
 
+static bool db_is_placeholder_title(const char *title, const char *app_id) {
+    if (!title || title[0] == '\0') return true;
+    if (app_id && strcmp(title, app_id) == 0) return true;
+    if (app_id && strncmp(title, "App ", 4) == 0 && strcmp(title + 4, app_id) == 0) return true;
+    bool all_digits = true;
+    for (const char *p = title; *p; p++) {
+        if (*p < '0' || *p > '9') {
+            all_digits = false;
+            break;
+        }
+    }
+    return all_digits;
+}
+
 int db_upsert_game(db_t *db, const char *app_id, const char *title,
                    const char *cover_file, const char *status) {
     if (!db || !db->initialized || !app_id || app_id[0] == '\0') return -1;
 
     const char *safe_title = (title && title[0] != '\0') ? title : app_id;
+    int incoming_is_placeholder = db_is_placeholder_title(safe_title, app_id) ? 1 : 0;
     const char *safe_cover = cover_file ? cover_file : "";
     const char *safe_status = (status && strcmp(status, "archived") == 0)
                                   ? "archived"
@@ -328,11 +343,17 @@ int db_upsert_game(db_t *db, const char *app_id, const char *title,
 
     pthread_mutex_lock(&db->lock);
 
+    /* Never overwrite a real saved game title (from Playden or Steam Schema)
+     * with a numeric AppID placeholder during later rescans. */
     static const char *sql =
         "INSERT INTO games (app_id, title, cover_file, status) "
         "VALUES (?1, ?2, ?3, ?4) "
         "ON CONFLICT(app_id) DO UPDATE SET "
-        "  title = CASE WHEN length(excluded.title) > 0 THEN excluded.title ELSE games.title END, "
+        "  title = CASE "
+        "    WHEN length(excluded.title) > 0 AND ?5 = 0 THEN excluded.title "
+        "    WHEN length(games.title) = 0 OR games.title = games.app_id THEN excluded.title "
+        "    ELSE games.title "
+        "  END, "
         "  cover_file = CASE WHEN length(excluded.cover_file) > 0 THEN excluded.cover_file ELSE games.cover_file END, "
         "  status = excluded.status;";
 
@@ -348,6 +369,7 @@ int db_upsert_game(db_t *db, const char *app_id, const char *title,
     sqlite3_bind_text(stmt, 2, safe_title, -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 3, safe_cover, -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 4, safe_status, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt, 5, incoming_is_placeholder);
 
     rc = sqlite3_step(stmt);
     sqlite3_finalize(stmt);

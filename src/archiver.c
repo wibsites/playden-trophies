@@ -106,6 +106,9 @@ static const char *cover_extension(const char *path) {
     if (strcasecmp(dot, ".jpg") == 0 || strcasecmp(dot, ".jpeg") == 0) {
         return ".jpg";
     }
+    if (strcasecmp(dot, ".webp") == 0) {
+        return ".webp";
+    }
     return ".png";
 }
 

@@ -413,7 +413,9 @@
 
       var archivedHtml = (g.status === "archived")
         ? '<span class="archived-tag">مؤرشفة</span>'
-        : "";
+        : (!g.schema_ready && g.total_count === 0
+            ? '<span class="schema-badge missing">تحتاج جلب التروفيز</span>'
+            : "");
 
       var fillClass = (g.progress_pct === 100) ? "progress-fill complete" : "progress-fill";
 
@@ -472,6 +474,13 @@
       ? ' <span class="archived-tag">مؤرشفة</span>'
       : "";
 
+    var statusBadgeHtml = g.schema_ready
+      ? '<span class="schema-badge ready">جاهزة للرصد</span>'
+      : '<span class="schema-badge missing">تحتاج جلب قائمة التروفيز</span>';
+
+    var actionBtnClass = g.schema_ready ? "secondary-btn focusable" : "primary-btn focusable";
+    var actionBtnText = g.schema_ready ? "تحديث / استيراد التروفيز" : "تفعيل وجلب التروفيز";
+
     $("game-hero").innerHTML =
       '<div class="hero-cover">' + coverHtml + "</div>" +
       '<div class="hero-meta">' +
@@ -489,7 +498,15 @@
           "</div>" +
           "<span>تم فتح " + g.unlocked_count + " من " + g.total_count + "</span>" +
         "</div>" +
+        '<div class="hero-status-row">' +
+          statusBadgeHtml +
+          '<button type="button" id="btn-open-schema-modal" class="' + actionBtnClass + '">' + actionBtnText + "</button>" +
+        "</div>" +
       "</div>";
+
+    $("btn-open-schema-modal").addEventListener("click", function () {
+      openSchemaModal(g);
+    });
 
     /* Platinum Banner if earned */
     var platWrap = $("platinum-banner-wrap");
@@ -541,6 +558,24 @@
     var lockedList = $("locked-list");
     unlockedList.innerHTML = "";
     lockedList.innerHTML = "";
+
+    if (trophies.length === 0) {
+      $("unlocked-section").classList.add("hidden");
+      $("locked-section").classList.remove("hidden");
+      lockedList.innerHTML =
+        '<div class="glass-card schema-empty-card">' +
+          '<span class="schema-badge missing">تحتاج جلب قائمة التروفيز</span>' +
+          "<p>لم يتم العثور على <code>steam_settings/achievements.json</code> لهذه اللعبة بعد. اضغط على الزر أدناه لجلب التروفيز من Steam أو استيرادها من جوالك وتفعيل رصدها في Playden.</p>" +
+          '<button type="button" id="btn-empty-schema" class="primary-btn focusable">تفعيل وجلب التروفيز</button>' +
+        "</div>";
+      $("btn-empty-schema").addEventListener("click", function () {
+        openSchemaModal(g);
+      });
+      return;
+    }
+
+    $("unlocked-section").classList.remove("hidden");
+    $("locked-section").classList.remove("hidden");
 
     for (var u = 0; u < unlocked.length; u++) {
       unlockedList.appendChild(createUnlockedRow(g.app_id, unlocked[u]));
@@ -847,8 +882,130 @@
 
   function renderSettings(cfg, info) {
     $("sel-capture-mode").value = cfg.capture_mode || "off";
+    var keyMsg = $("steam-key-msg");
+    if (keyMsg) {
+      keyMsg.classList.remove("err");
+      if (cfg.has_steam_api_key) {
+        keyMsg.textContent = "المفتاح محفوظ: " + (cfg.steam_api_key_masked || "****");
+      } else {
+        keyMsg.textContent = "غير مُدخل (اختياري — الاستيراد اليدوي يعمل بدون مفتاح).";
+      }
+    }
     renderAvcapStatus(info);
     renderScanPaths(cfg.scan_paths || []);
+  }
+
+  /* =========================================================================
+   * Schema Activation Modal (Method A: Steam Web API | Method B: JSON/ZIP)
+   * ========================================================================= */
+  var schemaModalAppId = null;
+
+  function openSchemaModal(game) {
+    schemaModalAppId = game.app_id;
+    $("modal-schema-title").textContent = "تفعيل وجلب تروفيز — " + (game.title || game.app_id);
+    $("modal-schema-sub").textContent = "AppID: " + game.app_id +
+      (game.steam_settings_dir ? (" | " + game.steam_settings_dir) : "");
+
+    $("fetch-schema-msg").textContent = "";
+    $("fetch-schema-msg").classList.remove("err");
+    $("import-schema-msg").textContent = "";
+    $("import-schema-msg").classList.remove("err");
+    $("inp-modal-steam-key").value = "";
+    $("file-schema-import").value = "";
+
+    apiJson("/api/config").then(function (cfg) {
+      state.config = cfg;
+      if (cfg.has_steam_api_key) {
+        $("modal-steam-key-status").textContent =
+          "مفتاح Steam Web API محفوظ (" + (cfg.steam_api_key_masked || "****") + "). اضغط الزر أدناه لجلب التروفيز والأيقونات.";
+        $("modal-steam-key-row").classList.add("hidden");
+      } else {
+        $("modal-steam-key-status").textContent =
+          "أدخل مفتاح Steam Web API أدناه (سيُحفظ تلقائياً في الإعدادات) ثم اضغط «جلب التروفيز من Steam»:";
+        $("modal-steam-key-row").classList.remove("hidden");
+      }
+    }).catch(function () {});
+
+    $("modal-schema").classList.remove("hidden");
+    $("btn-fetch-steam-schema").focus();
+  }
+
+  function closeSchemaModal() {
+    $("modal-schema").classList.add("hidden");
+  }
+
+  function handleFetchSteamSchema() {
+    if (!schemaModalAppId) return;
+    var msg = $("fetch-schema-msg");
+    var btn = $("btn-fetch-steam-schema");
+    msg.classList.remove("err");
+
+    var enteredKey = ($("inp-modal-steam-key").value || "").trim();
+    var payload = {};
+    if (enteredKey) {
+      payload.api_key = enteredKey;
+      payload.save_key = true;
+    }
+
+    btn.disabled = true;
+    msg.textContent = "جاري الاتصال بـ Steam وجلب القائمة ونسب الندرة والأيقونات (قد يستغرق بضع ثوانٍ)...";
+
+    apiJson("/api/games/" + encodeURIComponent(schemaModalAppId) + "/fetch-schema", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    }).then(function (r) {
+      btn.disabled = false;
+      msg.textContent = "تم جلب وتفعيل " + r.trophies_count + " تروفي بنجاح (تم حفظ " + r.icons_saved + " أيقونة)!";
+      showToast("تم تفعيل " + r.trophies_count + " تروفي بنجاح");
+      loadProfileAndGames();
+      openGameDetail(schemaModalAppId);
+      setTimeout(closeSchemaModal, 900);
+    }).catch(function (err) {
+      btn.disabled = false;
+      msg.classList.add("err");
+      msg.textContent = "خطأ: " + err.message;
+    });
+  }
+
+  function handleImportSchema() {
+    if (!schemaModalAppId) return;
+    var input = $("file-schema-import");
+    var msg = $("import-schema-msg");
+    var btn = $("btn-import-schema");
+    msg.classList.remove("err");
+
+    if (!input.files || !input.files.length) {
+      msg.classList.add("err");
+      msg.textContent = "اختر ملف achievements.json أو أرشيف steam_settings.zip أولاً";
+      return;
+    }
+
+    var file = input.files[0];
+    btn.disabled = true;
+    msg.textContent = "جاري رفع واستيراد ملف التروفيز والأيقونات...";
+
+    fetch("/api/games/" + encodeURIComponent(schemaModalAppId) + "/import-schema", {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: file
+    }).then(function (res) {
+      return res.json().then(function (d) {
+        if (!res.ok) throw new Error((d && d.error) ? d.error : "فشل الاستيراد");
+        return d;
+      });
+    }).then(function (r) {
+      btn.disabled = false;
+      msg.textContent = "تم استيراد وتفعيل " + r.trophies_count + " تروفي (أيقونات محفوظة: " + r.icons_saved + ")!";
+      showToast("تم استيراد " + r.trophies_count + " تروفي بنجاح");
+      loadProfileAndGames();
+      openGameDetail(schemaModalAppId);
+      setTimeout(closeSchemaModal, 900);
+    }).catch(function (err) {
+      btn.disabled = false;
+      msg.classList.add("err");
+      msg.textContent = "خطأ: " + err.message;
+    });
   }
 
   function saveConfig(patch) {
@@ -986,7 +1143,10 @@
             (document.activeElement.tagName === "INPUT" || document.activeElement.tagName === "SELECT")) {
           return;
         }
-        if (!$("modal-trophy").classList.contains("hidden")) {
+        if (!$("modal-schema").classList.contains("hidden")) {
+          e.preventDefault();
+          closeSchemaModal();
+        } else if (!$("modal-trophy").classList.contains("hidden")) {
           e.preventDefault();
           closeTrophyModal();
         } else if (!$("modal-qr").classList.contains("hidden")) {
@@ -1023,6 +1183,7 @@
       $("modal-qr").classList.add("hidden");
     });
     $("btn-close-trophy-modal").addEventListener("click", closeTrophyModal);
+    $("btn-close-schema-modal").addEventListener("click", closeSchemaModal);
 
     $("modal-trophy").addEventListener("click", function (e) {
       if (e.target === $("modal-trophy")) closeTrophyModal();
@@ -1030,9 +1191,22 @@
     $("modal-qr").addEventListener("click", function (e) {
       if (e.target === $("modal-qr")) $("modal-qr").classList.add("hidden");
     });
+    $("modal-schema").addEventListener("click", function (e) {
+      if (e.target === $("modal-schema")) closeSchemaModal();
+    });
+
+    $("btn-fetch-steam-schema").addEventListener("click", handleFetchSteamSchema);
+    $("btn-import-schema").addEventListener("click", handleImportSchema);
 
     $("sel-capture-mode").addEventListener("change", function () {
       saveConfig({ capture_mode: this.value });
+    });
+
+    $("btn-save-steam-key").addEventListener("click", function () {
+      var inp = $("inp-steam-key");
+      var val = (inp.value || "").trim();
+      inp.value = "";
+      saveConfig({ steam_api_key: val });
     });
 
     $("btn-install-sound").addEventListener("click", function () {

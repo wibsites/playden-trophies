@@ -185,7 +185,21 @@
 
         <!-- Playden Paths & Health Card -->
         <div class="glass-card settings-card">
-          <h2 class="card-title">فحص صحة مسارات Playden</h2>
+          <h2 class="card-title">مفتاح Steam Web API ومسارات Playden</h2>
+
+          <div class="action-block">
+            <label class="field-label" for="inp-steam-key">مفتاح Steam Web API Key (اختياري لجلب التروفيز تلقائياً)</label>
+            <p class="card-desc">يُستخدم فقط عند الضغط على «جلب التروفيز من Steam» داخل صفحة اللعبة. يمكنك أيضاً استيراد <code>achievements.json</code> أو <code>.zip</code> يدوياً بدون مفتاح.</p>
+            <div class="add-path-row">
+              <input id="inp-steam-key" type="password" class="text-input focusable" placeholder="أدخل مفتاح Steam Web API..." dir="ltr" autocomplete="off">
+              <button id="btn-save-steam-key" class="primary-btn focusable" type="button">حفظ المفتاح</button>
+            </div>
+            <div class="action-msg" id="steam-key-msg"></div>
+          </div>
+
+          <hr class="divider">
+
+          <h3 class="sub-title">فحص صحة مسارات Playden</h3>
           <p class="card-desc">مسارات البحث عن ألعاب Playden وملفات <code>steam_settings/achievements.json</code>:</p>
           <div id="scan-paths-list" class="paths-list"></div>
           <div class="add-path-row">
@@ -210,6 +224,45 @@
       </div>
     </section>
   </main>
+
+  <!-- Modal: Activate & Fetch/Import Trophy Schema (Method A + Method B) -->
+  <div id="modal-schema" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card glass-card">
+      <div class="modal-head">
+        <div>
+          <h3 id="modal-schema-title">تفعيل وجلب التروفيز</h3>
+          <p id="modal-schema-sub" class="modal-sub" dir="ltr"></p>
+        </div>
+        <button id="btn-close-schema-modal" class="icon-btn focusable" type="button" aria-label="إغلاق">&#10005;</button>
+      </div>
+
+      <p class="card-desc">
+        لا ينشئ Playden ملف <code>steam_settings/achievements.json</code> افتراضياً؛ تفعيل القائمة يتيح عرض التروفيز ورصد فتحها تلقائياً داخل <code>gbe_fork</code> مع الحفاظ على صلاحيات وملكية مجلدات Playden وأخذ نسخة احتياطية في <code>.ptv-backup/</code>.
+      </p>
+
+      <div class="schema-method-box">
+        <h4 class="sub-title">الطريقة أ: جلب تلقائي عبر Steam Web API</h4>
+        <p class="card-desc" id="modal-steam-key-status">جلب أسماء وأوصاف التروفيز (بالعربية مع بديل إنجليزي) ونسب الندرة وأيقونات التروفيز مباشرةً.</p>
+        <div class="add-path-row" id="modal-steam-key-row">
+          <input id="inp-modal-steam-key" type="password" class="text-input focusable" placeholder="مفتاح Steam Web API (إن لم يُحفظ في الإعدادات)" dir="ltr" autocomplete="off">
+        </div>
+        <button id="btn-fetch-steam-schema" class="primary-btn focusable" type="button">جلب التروفيز من Steam</button>
+        <div class="action-msg" id="fetch-schema-msg"></div>
+      </div>
+
+      <hr class="divider">
+
+      <div class="schema-method-box">
+        <h4 class="sub-title">الطريقة ب: استيراد يدوي بدون مفتاح API (من الجوال أو المتصفح)</h4>
+        <p class="card-desc">ارفع ملف <code>achievements.json</code> أو أرشيف <code>steam_settings.zip</code> (يشمل مجلد <code>images/</code>) لتفعيله وحفظه تلقائياً.</p>
+        <div class="restore-row">
+          <input id="file-schema-import" type="file" accept=".json,.zip,application/json,application/zip" class="file-input focusable">
+          <button id="btn-import-schema" class="secondary-btn focusable" type="button">استيراد achievements.json أو steam_settings.zip</button>
+        </div>
+        <div class="action-msg" id="import-schema-msg"></div>
+      </div>
+    </div>
+  </div>
 
   <!-- Modal: Unlocked Trophy Moment (Video / Snapshot Viewer) -->
   <div id="modal-trophy" class="modal-backdrop hidden" role="dialog" aria-modal="true">

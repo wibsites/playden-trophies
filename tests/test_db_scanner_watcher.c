@@ -648,6 +648,130 @@ static void test_db_multithreaded_safety(void) {
     (void)rm_rf_nosymlink(root);
 }
 
+/* =========================================================================
+ * Test 8: Playden offline metadata & cover discovery
+ * (/data/playden/runtime-state/installs.json, /data/playden/art/,
+ *  and /data/homebrew/FAKE78xxx/sce_sys/param.json + icon0.png)
+ * ========================================================================= */
+static void test_playden_metadata_installs_art_and_fake_cards(void) {
+    char root[PLAYDEN_PATH_MAX];
+    make_temp_sandbox(root, sizeof(root));
+
+    char data_dir[PLAYDEN_PATH_MAX];
+    char games_root[PLAYDEN_PATH_MAX];
+    char rt_dir[PLAYDEN_PATH_MAX];
+    char user_dir[PLAYDEN_PATH_MAX];
+    char art_dir[PLAYDEN_PATH_MAX];
+    char hb_dir[PLAYDEN_PATH_MAX];
+    char p[PLAYDEN_PATH_MAX];
+
+    snprintf(data_dir, sizeof(data_dir), "%s/vault", root);
+    snprintf(games_root, sizeof(games_root), "%s/playden-games", root);
+    snprintf(rt_dir, sizeof(rt_dir), "%s/playden/runtime-state", root);
+    snprintf(user_dir, sizeof(user_dir), "%s/playden/user", root);
+    snprintf(art_dir, sizeof(art_dir), "%s/playden/art", root);
+    snprintf(hb_dir, sizeof(hb_dir), "%s/homebrew", root);
+
+    /* Simulate two Playden games with numeric folders & NO achievements.json yet:
+     * 1) 1326470 -> title from installs.json + cover from art/1326470.webp
+     * 2) 620     -> linked to FAKE78002 via installs.json, title + icon0.png from FAKE78002/sce_sys/ */
+    snprintf(p, sizeof(p), "%s/1326470/steam_settings", games_root);
+    TEST_ASSERT_EQ_INT(0, playden_mkdir_p(p, 0755));
+    snprintf(p, sizeof(p), "%s/1326470/steam_api64.dll", games_root);
+    TEST_ASSERT_EQ_INT(0, write_text_file(p, "dll"));
+    snprintf(p, sizeof(p), "%s/1326470/steam_settings/steam_appid.txt", games_root);
+    TEST_ASSERT_EQ_INT(0, write_text_file(p, "1326470\n"));
+
+    snprintf(p, sizeof(p), "%s/620/bin/steam_settings", games_root);
+    TEST_ASSERT_EQ_INT(0, playden_mkdir_p(p, 0755));
+    snprintf(p, sizeof(p), "%s/620/bin/steam_api.dll", games_root);
+    TEST_ASSERT_EQ_INT(0, write_text_file(p, "dll"));
+    snprintf(p, sizeof(p), "%s/620/bin/steam_settings/steam_appid.txt", games_root);
+    TEST_ASSERT_EQ_INT(0, write_text_file(p, "620\n"));
+
+    /* Playden runtime-state/installs.json */
+    TEST_ASSERT_EQ_INT(0, playden_mkdir_p(rt_dir, 0755));
+    TEST_ASSERT_EQ_INT(0, playden_mkdir_p(user_dir, 0755));
+    snprintf(p, sizeof(p), "%s/installs.json", rt_dir);
+    TEST_ASSERT_EQ_INT(0, write_text_file(
+        p,
+        "{\n"
+        "  \"installs\": [\n"
+        "    {\"appId\": 1326470, \"name\": \"Sons Of The Forest\", \"titleId\": \"FAKE78001\"},\n"
+        "    {\"appId\": \"620\", \"titleId\": \"FAKE78002\"}\n"
+        "  ]\n"
+        "}\n"));
+
+    /* Playden /data/playden/art/1326470.webp */
+    TEST_ASSERT_EQ_INT(0, playden_mkdir_p(art_dir, 0755));
+    snprintf(p, sizeof(p), "%s/1326470.webp", art_dir);
+    TEST_ASSERT_EQ_INT(0, write_text_file(p, "RIFF....WEBPfakewebpbytes"));
+
+    /* Playden /data/homebrew/FAKE78002/sce_sys/param.json + icon0.png */
+    snprintf(p, sizeof(p), "%s/FAKE78002/sce_sys", hb_dir);
+    TEST_ASSERT_EQ_INT(0, playden_mkdir_p(p, 0755));
+    snprintf(p, sizeof(p), "%s/FAKE78002/sce_sys/param.json", hb_dir);
+    TEST_ASSERT_EQ_INT(0, write_text_file(
+        p,
+        "{\n"
+        "  \"titleId\": \"FAKE78002\",\n"
+        "  \"localizedParameters\": {\n"
+        "    \"en-US\": { \"titleName\": \"Portal 2\" }\n"
+        "  }\n"
+        "}\n"));
+    snprintf(p, sizeof(p), "%s/FAKE78002/sce_sys/icon0.png", hb_dir);
+    TEST_ASSERT_EQ_INT(0, write_text_file(p, "\x89PNG\r\n\x1a\nfakeicon0bytes"));
+
+    playden_paths_t paths;
+    TEST_ASSERT_EQ_INT(0, playden_paths_init(&paths, data_dir));
+
+    playden_config_t cfg;
+    config_set_defaults(&cfg);
+    cfg.scan_path_count = 1;
+    snprintf(cfg.scan_paths[0], sizeof(cfg.scan_paths[0]), "%s", games_root);
+    snprintf(cfg.playden_runtime_dir, sizeof(cfg.playden_runtime_dir), "%s", rt_dir);
+    snprintf(cfg.playden_user_dir, sizeof(cfg.playden_user_dir), "%s", user_dir);
+    snprintf(cfg.playden_art_dir, sizeof(cfg.playden_art_dir), "%s", art_dir);
+    snprintf(cfg.homebrew_dir, sizeof(cfg.homebrew_dir), "%s", hb_dir);
+
+    scanner_result_t scan;
+    TEST_ASSERT_EQ_INT(0, scanner_scan_all(&cfg, &scan));
+    TEST_ASSERT_EQ_INT(2, (int)scan.count);
+
+    db_t db;
+    TEST_ASSERT_EQ_INT(0, db_open(&db, paths.db_path));
+    int newly = 0;
+    TEST_ASSERT_EQ_INT(0, archiver_sync_all(&db, &paths, &scan, &newly));
+    TEST_ASSERT_EQ_INT(2, newly);
+    scanner_result_free(&scan);
+
+    /* Verify real titles & archived covers (including .webp and FAKE78002 icon0.png) */
+    db_game_t g1, g2;
+    TEST_ASSERT_EQ_INT(0, db_get_game(&db, "1326470", &g1));
+    TEST_ASSERT_EQ_STR("Sons Of The Forest", g1.title);
+    TEST_ASSERT_EQ_STR("cover.webp", g1.cover_file);
+    TEST_ASSERT_EQ_INT(0, g1.total_count);
+
+    TEST_ASSERT_EQ_INT(0, db_get_game(&db, "620", &g2));
+    TEST_ASSERT_EQ_STR("Portal 2", g2.title);
+    TEST_ASSERT_EQ_STR("cover.png", g2.cover_file);
+    TEST_ASSERT_EQ_INT(0, g2.total_count);
+
+    struct stat st;
+    snprintf(p, sizeof(p), "%s/1326470/cover.webp", paths.games_dir);
+    TEST_ASSERT_EQ_INT(0, lstat(p, &st));
+    snprintf(p, sizeof(p), "%s/620/cover.png", paths.games_dir);
+    TEST_ASSERT_EQ_INT(0, lstat(p, &st));
+
+    /* Verify numeric placeholder rescan NEVER overwrites saved real title */
+    TEST_ASSERT_EQ_INT(0, db_upsert_game(&db, "1326470", "1326470", "", "installed"));
+    TEST_ASSERT_EQ_INT(0, db_get_game(&db, "1326470", &g1));
+    TEST_ASSERT_EQ_STR("Sons Of The Forest", g1.title);
+
+    db_close(&db);
+    (void)rm_rf_nosymlink(root);
+}
+
 int main(void) {
     RUN_TEST(test_scanner_wine_symlink_loop_and_deep_binaries);
     RUN_TEST(test_gbe_fork_localized_schema_parser);
@@ -656,5 +780,6 @@ int main(void) {
     RUN_TEST(test_notify_utf8_and_sound_installer);
     RUN_TEST(test_media_tile_skip_when_registered);
     RUN_TEST(test_db_multithreaded_safety);
+    RUN_TEST(test_playden_metadata_installs_art_and_fake_cards);
     TEST_SUMMARY();
 }

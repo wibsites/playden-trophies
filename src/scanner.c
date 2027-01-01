@@ -233,13 +233,25 @@ int scanner_parse_schema_json(const char *schema_path,
     free(text);
     if (!root) return -1;
 
-    /* Support root array (standard gbe_fork) or {"achievements": [...]} wrapper */
+    /* Support root array (standard gbe_fork), {"achievements": [...]}, or
+     * Steam GetSchemaForGame wrapper {"game":{"availableGameStats":{"achievements":[...]}}} */
     const cJSON *arr = NULL;
     if (cJSON_IsArray(root)) {
         arr = root;
     } else if (cJSON_IsObject(root)) {
         const cJSON *inner = cJSON_GetObjectItemCaseSensitive(root, "achievements");
-        if (cJSON_IsArray(inner)) arr = inner;
+        if (cJSON_IsArray(inner)) {
+            arr = inner;
+        } else {
+            const cJSON *game_obj = cJSON_GetObjectItemCaseSensitive(root, "game");
+            if (cJSON_IsObject(game_obj)) {
+                const cJSON *stats = cJSON_GetObjectItemCaseSensitive(game_obj, "availableGameStats");
+                if (cJSON_IsObject(stats)) {
+                    const cJSON *achs = cJSON_GetObjectItemCaseSensitive(stats, "achievements");
+                    if (cJSON_IsArray(achs)) arr = achs;
+                }
+            }
+        }
     }
 
     if (!arr) {
@@ -895,6 +907,614 @@ static void match_bottles_to_games(const playden_config_t *cfg, scanner_result_t
     }
 }
 
+/* =========================================================================
+ * Playden Offline Metadata & Artwork Enrichment
+ *  1) /data/playden/runtime-state/installs.json & JSON files in runtime-state/ and user/
+ *  2) /data/playden/art/<app_id>.(jpg|jpeg|png|webp)
+ *  3) /data/homebrew/FAKE78... / sce_sys/param.json + icon0.png / pic0.png
+ * ========================================================================= */
+
+bool scanner_is_placeholder_title(const char *title, const char *app_id) {
+    if (!title || title[0] == '\0') return true;
+    if (app_id && app_id[0] != '\0') {
+        if (strcmp(title, app_id) == 0) return true;
+        if (strncmp(title, "App ", 4) == 0 && strcmp(title + 4, app_id) == 0) return true;
+    }
+    return is_numeric_appid(title);
+}
+
+static bool is_supported_image_file(const char *name) {
+    return has_suffix_ci(name, ".jpg") || has_suffix_ci(name, ".jpeg") ||
+           has_suffix_ci(name, ".png") || has_suffix_ci(name, ".webp");
+}
+
+static bool is_fake_title_id(const char *s) {
+    if (!s) return false;
+    size_t len = strlen(s);
+    if (len < 7 || len > 16) return false;
+    if (strncasecmp(s, "FAKE", 4) != 0) return false;
+    for (size_t i = 4; i < len; i++) {
+        if (!isalnum((unsigned char)s[i])) return false;
+    }
+    return true;
+}
+
+static const cJSON *get_obj_field_ci(const cJSON *obj, const char *const *keys, size_t nkeys) {
+    if (!obj || !cJSON_IsObject(obj)) return NULL;
+    for (size_t i = 0; i < nkeys; i++) {
+        const cJSON *it = cJSON_GetObjectItemCaseSensitive(obj, keys[i]);
+        if (it) return it;
+    }
+    const cJSON *child = NULL;
+    cJSON_ArrayForEach(child, obj) {
+        if (!child->string) continue;
+        for (size_t i = 0; i < nkeys; i++) {
+            if (strcasecmp(child->string, keys[i]) == 0) return child;
+        }
+    }
+    return NULL;
+}
+
+static bool json_item_to_appid(const cJSON *it, char *out, size_t out_size) {
+    if (!it || !out || out_size == 0) return false;
+    out[0] = '\0';
+    if (cJSON_IsString(it) && it->valuestring) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "%s", it->valuestring);
+        trim_whitespace(buf);
+        if (is_numeric_appid(buf)) {
+            snprintf(out, out_size, "%s", buf);
+            return true;
+        }
+    } else if (cJSON_IsNumber(it) && it->valuedouble > 0.0) {
+        long long v = (long long)(it->valuedouble + 0.5);
+        if (v > 0 && v < 9999999999LL) {
+            snprintf(out, out_size, "%lld", v);
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool json_item_to_string(const cJSON *it, char *out, size_t out_size) {
+    if (!it || !out || out_size == 0) return false;
+    out[0] = '\0';
+    if (!cJSON_IsString(it) || !it->valuestring) return false;
+    snprintf(out, out_size, "%s", it->valuestring);
+    trim_whitespace(out);
+    return out[0] != '\0';
+}
+
+typedef struct {
+    char app_id[64];
+    char title[256];
+    char fake_title_id[32];
+    char install_path[PLAYDEN_PATH_MAX];
+    char cover_path[PLAYDEN_PATH_MAX];
+} playden_meta_entry_t;
+
+typedef struct {
+    playden_meta_entry_t *items;
+    size_t count;
+    size_t cap;
+} playden_meta_list_t;
+
+static playden_meta_entry_t *meta_find_or_add(playden_meta_list_t *list,
+                                              const char *app_id,
+                                              const char *fake_title_id) {
+    for (size_t i = 0; i < list->count; i++) {
+        if (app_id && app_id[0] != '\0' && strcmp(list->items[i].app_id, app_id) == 0) {
+            return &list->items[i];
+        }
+        if (fake_title_id && fake_title_id[0] != '\0' &&
+            list->items[i].fake_title_id[0] != '\0' &&
+            strcasecmp(list->items[i].fake_title_id, fake_title_id) == 0) {
+            return &list->items[i];
+        }
+    }
+    if (list->count == list->cap) {
+        size_t ncap = (list->cap == 0) ? 16 : (list->cap * 2);
+        playden_meta_entry_t *grown = realloc(list->items, ncap * sizeof(*grown));
+        if (!grown) return NULL;
+        list->items = grown;
+        list->cap = ncap;
+    }
+    playden_meta_entry_t *e = &list->items[list->count++];
+    memset(e, 0, sizeof(*e));
+    if (app_id && app_id[0] != '\0') {
+        snprintf(e->app_id, sizeof(e->app_id), "%s", app_id);
+    }
+    if (fake_title_id && fake_title_id[0] != '\0') {
+        snprintf(e->fake_title_id, sizeof(e->fake_title_id), "%s", fake_title_id);
+    }
+    return e;
+}
+
+static void extract_playden_meta_recursive(const cJSON *node, const char *parent_key,
+                                           int depth, playden_meta_list_t *out) {
+    if (!node || depth > 6) return;
+
+    if (cJSON_IsArray(node)) {
+        const cJSON *it = NULL;
+        cJSON_ArrayForEach(it, node) {
+            extract_playden_meta_recursive(it, NULL, depth + 1, out);
+        }
+        return;
+    }
+
+    if (!cJSON_IsObject(node)) return;
+
+    static const char *const k_appid_keys[] = {
+        "app_id", "appId", "appid", "steam_app_id", "steamAppId", "steamAppID",
+        "steam_id", "steamId", "id"
+    };
+    static const char *const k_title_keys[] = {
+        "name", "title", "game_name", "gameName", "display_name", "displayName", "titleName"
+    };
+    static const char *const k_fake_keys[] = {
+        "title_id", "titleId", "titleID", "fake_title_id", "fakeTitleId",
+        "homebrew_id", "homebrewId", "ps5_title_id", "ps5TitleId", "package_id", "shortcut_id"
+    };
+    static const char *const k_path_keys[] = {
+        "install_path", "installPath", "game_path", "gamePath", "install_dir",
+        "installDir", "game_dir", "gameDir", "bottle_path", "bottlePath", "path", "dir", "root"
+    };
+    static const char *const k_cover_keys[] = {
+        "cover", "cover_path", "coverPath", "art", "art_path", "artPath",
+        "poster", "poster_path", "boxart", "icon", "icon_path", "iconPath"
+    };
+
+    char app_id[64] = "";
+    char fake_id[32] = "";
+    char title[256] = "";
+    char inst_path[PLAYDEN_PATH_MAX] = "";
+    char cover_path[PLAYDEN_PATH_MAX] = "";
+
+    const cJSON *it_app = get_obj_field_ci(node, k_appid_keys, sizeof(k_appid_keys) / sizeof(k_appid_keys[0]));
+    (void)json_item_to_appid(it_app, app_id, sizeof(app_id));
+    if (app_id[0] == '\0' && parent_key && is_numeric_appid(parent_key)) {
+        snprintf(app_id, sizeof(app_id), "%s", parent_key);
+    }
+
+    const cJSON *it_fake = get_obj_field_ci(node, k_fake_keys, sizeof(k_fake_keys) / sizeof(k_fake_keys[0]));
+    if (json_item_to_string(it_fake, fake_id, sizeof(fake_id)) && !is_fake_title_id(fake_id)) {
+        fake_id[0] = '\0';
+    }
+    if (fake_id[0] == '\0' && parent_key && is_fake_title_id(parent_key)) {
+        snprintf(fake_id, sizeof(fake_id), "%s", parent_key);
+    }
+
+    const cJSON *it_title = get_obj_field_ci(node, k_title_keys, sizeof(k_title_keys) / sizeof(k_title_keys[0]));
+    (void)json_item_to_string(it_title, title, sizeof(title));
+
+    const cJSON *it_path = get_obj_field_ci(node, k_path_keys, sizeof(k_path_keys) / sizeof(k_path_keys[0]));
+    (void)json_item_to_string(it_path, inst_path, sizeof(inst_path));
+
+    const cJSON *it_cover = get_obj_field_ci(node, k_cover_keys, sizeof(k_cover_keys) / sizeof(k_cover_keys[0]));
+    (void)json_item_to_string(it_cover, cover_path, sizeof(cover_path));
+
+    /* If we couldn't extract app_id explicitly, check if install_path basename is numeric */
+    if (app_id[0] == '\0' && inst_path[0] == '/') {
+        const char *base = strrchr(inst_path, '/');
+        base = base ? (base + 1) : inst_path;
+        if (is_numeric_appid(base)) {
+            snprintf(app_id, sizeof(app_id), "%s", base);
+        }
+    }
+
+    if ((app_id[0] != '\0' || fake_id[0] != '\0') &&
+        (!scanner_is_placeholder_title(title, app_id) || fake_id[0] != '\0' ||
+         inst_path[0] != '\0' || cover_path[0] != '\0')) {
+        playden_meta_entry_t *e = meta_find_or_add(out, app_id, fake_id);
+        if (e) {
+            if (e->app_id[0] == '\0' && app_id[0] != '\0') {
+                snprintf(e->app_id, sizeof(e->app_id), "%s", app_id);
+            }
+            if (e->fake_title_id[0] == '\0' && fake_id[0] != '\0') {
+                snprintf(e->fake_title_id, sizeof(e->fake_title_id), "%s", fake_id);
+            }
+            if (scanner_is_placeholder_title(e->title, e->app_id) &&
+                !scanner_is_placeholder_title(title, e->app_id)) {
+                snprintf(e->title, sizeof(e->title), "%s", title);
+            }
+            if (e->install_path[0] == '\0' && inst_path[0] == '/') {
+                snprintf(e->install_path, sizeof(e->install_path), "%s", inst_path);
+            }
+            if (e->cover_path[0] == '\0' && cover_path[0] != '\0') {
+                snprintf(e->cover_path, sizeof(e->cover_path), "%s", cover_path);
+            }
+        }
+    }
+
+    /* Recurse into child objects/arrays (e.g. {"installs": [...]}, {"games": {"1326470": {...}}}) */
+    const cJSON *child = NULL;
+    cJSON_ArrayForEach(child, node) {
+        if (cJSON_IsObject(child) || cJSON_IsArray(child)) {
+            extract_playden_meta_recursive(child, child->string, depth + 1, out);
+        }
+    }
+}
+
+static void parse_playden_json_file(const char *path, playden_meta_list_t *out) {
+    char *txt = read_entire_file_nosymlink(path, 2u * 1024u * 1024u);
+    if (!txt) return;
+
+    const char *p = txt;
+    if ((unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBB && (unsigned char)p[2] == 0xBF) {
+        p += 3;
+    }
+
+    cJSON *root = cJSON_Parse(p);
+    free(txt);
+    if (!root) return;
+
+    extract_playden_meta_recursive(root, NULL, 0, out);
+    cJSON_Delete(root);
+}
+
+static void scan_playden_json_dir(const char *dir_path, playden_meta_list_t *out) {
+    if (!dir_path || dir_path[0] == '\0' || !is_dir_nosymlink(dir_path)) return;
+
+    /* Priority: installs.json first if present */
+    char installs[PLAYDEN_PATH_MAX];
+    if (join_path(installs, sizeof(installs), dir_path, "installs.json") &&
+        is_regular_file_nosymlink(installs)) {
+        parse_playden_json_file(installs, out);
+    }
+
+    DIR *d = opendir(dir_path);
+    if (!d) return;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (is_skipped_wine_dir(ent->d_name)) continue;
+        if (!has_suffix_ci(ent->d_name, ".json")) continue;
+        if (strcasecmp(ent->d_name, "installs.json") == 0) continue;
+
+        char full[PLAYDEN_PATH_MAX];
+        if (join_path(full, sizeof(full), dir_path, ent->d_name) &&
+            is_regular_file_nosymlink(full)) {
+            parse_playden_json_file(full, out);
+        }
+    }
+    closedir(d);
+}
+
+static bool find_cover_in_art_dir(const char *art_dir, const char *key,
+                                  char *out_path, size_t out_size) {
+    if (!art_dir || art_dir[0] == '\0' || !key || key[0] == '\0' || !is_dir_nosymlink(art_dir)) {
+        return false;
+    }
+
+    static const char *const k_exts[] = { ".jpg", ".jpeg", ".png", ".webp" };
+    char cand[PLAYDEN_PATH_MAX];
+    char fname[160];
+
+    /* 1. Direct <art_dir>/<key>.(jpg|jpeg|png|webp) */
+    for (size_t i = 0; i < sizeof(k_exts) / sizeof(k_exts[0]); i++) {
+        snprintf(fname, sizeof(fname), "%s%s", key, k_exts[i]);
+        if (join_path(cand, sizeof(cand), art_dir, fname) && is_regular_file_nosymlink(cand)) {
+            snprintf(out_path, out_size, "%s", cand);
+            return true;
+        }
+    }
+
+    /* 2. Subdirectory <art_dir>/<key>/(cover|header|library|poster|icon0).* */
+    char sub[PLAYDEN_PATH_MAX];
+    if (join_path(sub, sizeof(sub), art_dir, key) && is_dir_nosymlink(sub)) {
+        static const char *const k_names[] = {
+            "cover", "library_600x900", "poster", "header", "icon0", "pic0"
+        };
+        for (size_t n = 0; n < sizeof(k_names) / sizeof(k_names[0]); n++) {
+            for (size_t i = 0; i < sizeof(k_exts) / sizeof(k_exts[0]); i++) {
+                snprintf(fname, sizeof(fname), "%s%s", k_names[n], k_exts[i]);
+                if (join_path(cand, sizeof(cand), sub, fname) && is_regular_file_nosymlink(cand)) {
+                    snprintf(out_path, out_size, "%s", cand);
+                    return true;
+                }
+            }
+        }
+    }
+
+    /* 3. Prefix match <art_dir>/<key>_(cover|header|...).* or <key>-*.* */
+    size_t klen = strlen(key);
+    DIR *d = opendir(art_dir);
+    if (!d) return false;
+
+    bool found = false;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (is_skipped_wine_dir(ent->d_name)) continue;
+        if (!is_supported_image_file(ent->d_name)) continue;
+        if (strncasecmp(ent->d_name, key, klen) == 0 &&
+            (ent->d_name[klen] == '.' || ent->d_name[klen] == '_' || ent->d_name[klen] == '-')) {
+            if (join_path(cand, sizeof(cand), art_dir, ent->d_name) &&
+                is_regular_file_nosymlink(cand)) {
+                snprintf(out_path, out_size, "%s", cand);
+                found = true;
+                break;
+            }
+        }
+    }
+    closedir(d);
+    return found;
+}
+
+static bool extract_param_json_title(const cJSON *root, char *out, size_t out_size) {
+    if (!root || !cJSON_IsObject(root) || !out || out_size == 0) return false;
+    out[0] = '\0';
+
+    const cJSON *loc = cJSON_GetObjectItemCaseSensitive(root, "localizedParameters");
+    if (cJSON_IsObject(loc)) {
+        static const char *const k_locales[] = { "ar-AE", "ar-SA", "en-US", "en-GB" };
+        for (size_t i = 0; i < sizeof(k_locales) / sizeof(k_locales[0]); i++) {
+            const cJSON *lobj = cJSON_GetObjectItemCaseSensitive(loc, k_locales[i]);
+            if (cJSON_IsObject(lobj)) {
+                const cJSON *tn = cJSON_GetObjectItemCaseSensitive(lobj, "titleName");
+                if (json_item_to_string(tn, out, out_size)) return true;
+            }
+        }
+        const cJSON *child = NULL;
+        cJSON_ArrayForEach(child, loc) {
+            if (!cJSON_IsObject(child)) continue;
+            const cJSON *tn = cJSON_GetObjectItemCaseSensitive(child, "titleName");
+            if (json_item_to_string(tn, out, out_size)) return true;
+        }
+    }
+
+    static const char *const k_top[] = { "titleName", "title", "name" };
+    const cJSON *t = get_obj_field_ci(root, k_top, sizeof(k_top) / sizeof(k_top[0]));
+    return json_item_to_string(t, out, out_size);
+}
+
+static bool extract_appid_from_text_blob(const char *text, const scanner_result_t *res,
+                                         char *out_appid, size_t out_size) {
+    if (!text || !res || !out_appid || out_size == 0) return false;
+    /* Check if any known scanned game's app_id appears bounded in this metadata text */
+    for (size_t i = 0; i < res->count; i++) {
+        const char *aid = res->games[i].app_id;
+        size_t alen = strlen(aid);
+        if (alen == 0) continue;
+        const char *p = text;
+        while ((p = strstr(p, aid)) != NULL) {
+            bool left_ok = (p == text) || !isdigit((unsigned char)p[-1]);
+            bool right_ok = !isdigit((unsigned char)p[alen]);
+            if (left_ok && right_ok) {
+                snprintf(out_appid, out_size, "%s", aid);
+                return true;
+            }
+            p += alen;
+        }
+    }
+    return false;
+}
+
+static void scan_homebrew_fake_cards(const char *homebrew_dir,
+                                     const playden_meta_list_t *meta,
+                                     scanner_result_t *res) {
+    if (!homebrew_dir || homebrew_dir[0] == '\0' || !is_dir_nosymlink(homebrew_dir)) return;
+
+    DIR *d = opendir(homebrew_dir);
+    if (!d) return;
+
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (is_skipped_wine_dir(ent->d_name)) continue;
+
+        /* Match Playden FAKE78* shortcut cards or any fake_title_id known from installs.json */
+        bool is_target_card = (strncasecmp(ent->d_name, "FAKE78", 6) == 0);
+        const char *known_appid = NULL;
+
+        if (meta) {
+            for (size_t m = 0; m < meta->count; m++) {
+                if (meta->items[m].fake_title_id[0] != '\0' &&
+                    strcasecmp(meta->items[m].fake_title_id, ent->d_name) == 0) {
+                    is_target_card = true;
+                    if (meta->items[m].app_id[0] != '\0') {
+                        known_appid = meta->items[m].app_id;
+                    }
+                    break;
+                }
+            }
+        }
+        if (!is_target_card) continue;
+
+        char card_dir[PLAYDEN_PATH_MAX];
+        char sce_sys[PLAYDEN_PATH_MAX];
+        if (!join_path(card_dir, sizeof(card_dir), homebrew_dir, ent->d_name) ||
+            !is_dir_nosymlink(card_dir)) {
+            continue;
+        }
+        if (!join_path(sce_sys, sizeof(sce_sys), card_dir, "sce_sys") ||
+            !is_dir_nosymlink(sce_sys)) {
+            continue;
+        }
+
+        char param_path[PLAYDEN_PATH_MAX];
+        char card_title[256] = "";
+        char card_appid[64] = "";
+        if (known_appid) {
+            snprintf(card_appid, sizeof(card_appid), "%s", known_appid);
+        }
+
+        if (join_path(param_path, sizeof(param_path), sce_sys, "param.json") &&
+            is_regular_file_nosymlink(param_path)) {
+            char *txt = read_entire_file_nosymlink(param_path, 256u * 1024u);
+            if (txt) {
+                cJSON *root = cJSON_Parse(txt);
+                if (root && cJSON_IsObject(root)) {
+                    (void)extract_param_json_title(root, card_title, sizeof(card_title));
+                    if (card_appid[0] == '\0') {
+                        static const char *const k_ak[] = { "app_id", "appId", "steamAppId", "appid" };
+                        (void)json_item_to_appid(get_obj_field_ci(root, k_ak, 4),
+                                                 card_appid, sizeof(card_appid));
+                    }
+                    cJSON_Delete(root);
+                } else if (root) {
+                    cJSON_Delete(root);
+                }
+                if (card_appid[0] == '\0') {
+                    (void)extract_appid_from_text_blob(txt, res, card_appid, sizeof(card_appid));
+                }
+                free(txt);
+            }
+        }
+
+        /* Probe optional launch/config files inside FAKE78* card to link app_id */
+        if (card_appid[0] == '\0') {
+            static const char *const k_card_files[] = {
+                "steam_appid.txt", "app_id.txt", "playden.json", "launch.json",
+                "config.json", "args.txt", "sce_sys/playden.json"
+            };
+            for (size_t i = 0; i < sizeof(k_card_files) / sizeof(k_card_files[0]); i++) {
+                char fpath[PLAYDEN_PATH_MAX];
+                if (!join_path(fpath, sizeof(fpath), card_dir, k_card_files[i])) continue;
+                char *blob = read_entire_file_nosymlink(fpath, 64u * 1024u);
+                if (!blob) continue;
+                bool matched = extract_appid_from_text_blob(blob, res, card_appid, sizeof(card_appid));
+                free(blob);
+                if (matched) break;
+            }
+        }
+
+        /* Locate cover artwork in <card>/sce_sys/ (icon0.png or pic0.png) */
+        char card_cover[PLAYDEN_PATH_MAX] = "";
+        static const char *const k_card_art[] = {
+            "icon0.png", "pic0.png", "icon0.jpg", "pic0.jpg", "pic1.png"
+        };
+        for (size_t i = 0; i < sizeof(k_card_art) / sizeof(k_card_art[0]); i++) {
+            char ap[PLAYDEN_PATH_MAX];
+            if (join_path(ap, sizeof(ap), sce_sys, k_card_art[i]) &&
+                is_regular_file_nosymlink(ap)) {
+                snprintf(card_cover, sizeof(card_cover), "%s", ap);
+                break;
+            }
+        }
+
+        /* Match card to a scanned game by app_id, fake_title_id, or exact non-placeholder title */
+        scanned_game_t *target = NULL;
+        for (size_t i = 0; i < res->count; i++) {
+            scanned_game_t *g = &res->games[i];
+            if (card_appid[0] != '\0' && strcmp(g->app_id, card_appid) == 0) {
+                target = g;
+                break;
+            }
+            if (g->fake_title_id[0] != '\0' && strcasecmp(g->fake_title_id, ent->d_name) == 0) {
+                target = g;
+                break;
+            }
+            if (card_title[0] != '\0' && !scanner_is_placeholder_title(g->title, g->app_id) &&
+                strcasecmp(g->title, card_title) == 0) {
+                target = g;
+                break;
+            }
+        }
+
+        if (target) {
+            if (target->fake_title_id[0] == '\0') {
+                snprintf(target->fake_title_id, sizeof(target->fake_title_id), "%s", ent->d_name);
+            }
+            if (card_title[0] != '\0' &&
+                !scanner_is_placeholder_title(card_title, target->app_id) &&
+                scanner_is_placeholder_title(target->title, target->app_id)) {
+                snprintf(target->title, sizeof(target->title), "%s", card_title);
+            }
+            if (target->cover_src_path[0] == '\0' && card_cover[0] != '\0') {
+                snprintf(target->cover_src_path, sizeof(target->cover_src_path), "%s", card_cover);
+            }
+        }
+    }
+
+    closedir(d);
+}
+
+static void enrich_games_with_playden_metadata(const playden_config_t *cfg,
+                                               scanner_result_t *res) {
+    if (!cfg || !res) return;
+
+    const char *rt_dir = cfg->playden_runtime_dir[0] ? cfg->playden_runtime_dir : PLAYDEN_RUNTIME_STATE_DIR;
+    const char *usr_dir = cfg->playden_user_dir[0] ? cfg->playden_user_dir : PLAYDEN_USER_DIR;
+    const char *art_dir = cfg->playden_art_dir[0] ? cfg->playden_art_dir : PLAYDEN_ART_DIR;
+    const char *hb_dir = cfg->homebrew_dir[0] ? cfg->homebrew_dir : PLAYDEN_HOMEBREW_DIR;
+
+    /* 1. Read Playden runtime-state/installs.json and user/ JSON files */
+    playden_meta_list_t meta;
+    memset(&meta, 0, sizeof(meta));
+    scan_playden_json_dir(rt_dir, &meta);
+    scan_playden_json_dir(usr_dir, &meta);
+
+    /* If installs.json references an existing game path not yet scanned, scan it too */
+    for (size_t m = 0; m < meta.count; m++) {
+        const playden_meta_entry_t *e = &meta.items[m];
+        if (e->install_path[0] == '/' && is_dir_nosymlink(e->install_path)) {
+            bool already = false;
+            for (size_t i = 0; i < res->count; i++) {
+                if ((e->app_id[0] != '\0' && strcmp(res->games[i].app_id, e->app_id) == 0) ||
+                    strcmp(res->games[i].game_root, e->install_path) == 0) {
+                    already = true;
+                    break;
+                }
+            }
+            if (!already) {
+                scan_game_candidate_dir(e->install_path, res, NULL);
+            }
+        }
+    }
+
+    /* Apply installs.json metadata onto matched games */
+    for (size_t m = 0; m < meta.count; m++) {
+        const playden_meta_entry_t *e = &meta.items[m];
+        for (size_t i = 0; i < res->count; i++) {
+            scanned_game_t *g = &res->games[i];
+            bool match = false;
+            if (e->app_id[0] != '\0' && strcmp(g->app_id, e->app_id) == 0) {
+                match = true;
+            } else if (e->install_path[0] == '/' && g->game_root[0] != '\0' &&
+                       strcmp(g->game_root, e->install_path) == 0) {
+                match = true;
+            }
+            if (!match) continue;
+
+            if (e->title[0] != '\0' &&
+                !scanner_is_placeholder_title(e->title, g->app_id) &&
+                scanner_is_placeholder_title(g->title, g->app_id)) {
+                snprintf(g->title, sizeof(g->title), "%s", e->title);
+            }
+            if (e->fake_title_id[0] != '\0' && g->fake_title_id[0] == '\0') {
+                snprintf(g->fake_title_id, sizeof(g->fake_title_id), "%s", e->fake_title_id);
+            }
+            if (g->cover_src_path[0] == '\0' && e->cover_path[0] != '\0') {
+                if (e->cover_path[0] == '/' && is_regular_file_nosymlink(e->cover_path)) {
+                    snprintf(g->cover_src_path, sizeof(g->cover_src_path), "%s", e->cover_path);
+                } else {
+                    char joined[PLAYDEN_PATH_MAX];
+                    if (join_path(joined, sizeof(joined), art_dir, e->cover_path) &&
+                        is_regular_file_nosymlink(joined)) {
+                        snprintf(g->cover_src_path, sizeof(g->cover_src_path), "%s", joined);
+                    }
+                }
+            }
+        }
+    }
+
+    /* 2. Search /data/playden/art/ for <app_id> (and <fake_title_id>) artwork */
+    for (size_t i = 0; i < res->count; i++) {
+        scanned_game_t *g = &res->games[i];
+        char art_path[PLAYDEN_PATH_MAX] = "";
+        if (find_cover_in_art_dir(art_dir, g->app_id, art_path, sizeof(art_path))) {
+            /* Prefer official Playden art/ box art over generic fallback */
+            snprintf(g->cover_src_path, sizeof(g->cover_src_path), "%s", art_path);
+        } else if (g->cover_src_path[0] == '\0' && g->fake_title_id[0] != '\0' &&
+                   find_cover_in_art_dir(art_dir, g->fake_title_id, art_path, sizeof(art_path))) {
+            snprintf(g->cover_src_path, sizeof(g->cover_src_path), "%s", art_path);
+        }
+    }
+
+    /* 3. Scan /data/homebrew/FAKE78* / sce_sys/param.json + icon0.png / pic0.png */
+    scan_homebrew_fake_cards(hb_dir, &meta, res);
+
+    free(meta.items);
+}
+
 int scanner_scan_all(const playden_config_t *cfg, scanner_result_t *out) {
     if (!cfg || !out) return -1;
     memset(out, 0, sizeof(*out));
@@ -920,7 +1540,28 @@ int scanner_scan_all(const playden_config_t *cfg, scanner_result_t *out) {
     }
 
     match_bottles_to_games(cfg, out);
+    enrich_games_with_playden_metadata(cfg, out);
     return 0;
+}
+
+bool scanner_find_game_by_appid(const playden_config_t *cfg, const char *app_id,
+                                scanned_game_t *out_game) {
+    if (!cfg || !app_id || app_id[0] == '\0' || !out_game) return false;
+    memset(out_game, 0, sizeof(*out_game));
+
+    scanner_result_t res;
+    if (scanner_scan_all(cfg, &res) != 0) return false;
+
+    bool found = false;
+    for (size_t i = 0; i < res.count; i++) {
+        if (strcmp(res.games[i].app_id, app_id) == 0) {
+            *out_game = res.games[i];
+            found = true;
+            break;
+        }
+    }
+    scanner_result_free(&res);
+    return found;
 }
 
 void scanner_result_free(scanner_result_t *res) {
@@ -963,6 +1604,7 @@ int scanner_check_health(const playden_config_t *cfg, scanner_health_t *out,
     }
 
     match_bottles_to_games(cfg, res);
+    enrich_games_with_playden_metadata(cfg, res);
 
     out->total_games_found = (int)res->count;
     for (size_t i = 0; i < res->count; i++) {
